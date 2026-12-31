@@ -50,6 +50,15 @@ test "events of a stream that was replaced are ignored" {
     assert s.rows.len() == 0 && s.loading
 }
 
+test "listing again keeps the old rows until the new list is whole" {
+    let s = ready()
+    s.update(.Move(0))
+    s.apply(.Page { id: s.table, page: Page { rows: [row("3", "db", "Running")] }, first: true, last: false })
+    assert names(s) == "db web-10 web-9"
+    s.apply(.Page { id: s.table, page: Page { rows: [row("7", "new", "Running")] }, first: false, last: true })
+    assert names(s) == "db new" && s.sel == "3"
+}
+
 test "the filter needs every word, and sorting cycles up, down, off" {
     let s = ready()
     s.update(.Filter("WEB run"))

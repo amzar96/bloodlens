@@ -39,7 +39,6 @@ pub enum Msg {
     Connect
     Kind(u64)
     Fold(u64)
-    SideWheel(f32)
     Filter(str)
     FocusFilter
     Sort(u64)
@@ -131,7 +130,6 @@ pub struct App {
     kind: u64 = 0
     /// Closed sidebar sections, one per `SECTIONS`.
     folded: [bool; 7] = [false, false, false, false, true, true, true]
-    side_y: f32 = 0.0
     ns: str = ""
     namespaces: Vec<str> = []
 
@@ -142,6 +140,9 @@ pub struct App {
     wants: Vec<f32> = []
     rows: Vec<Row> = []
     by_uid: Map<str, u64> = Map.new()
+    /// A list that replaces the one on screen, until its last page is in.
+    fresh: Vec<Row> = []
+    relisting: bool = false
     /// Rows that pass the filter, in display order.
     shown: Vec<u64> = []
     loading: bool = false
@@ -433,13 +434,22 @@ pub fn App.apply(mut s: App, move ev: Ev) {
                 if first { s.events.clear(); s.event_cols = page.cols.clone() }
                 for r in page.rows { s.events.push(event_line(s.event_cols, r)) }
             } else if id == s.table {
-                if first { s.rows.clear(); s.by_uid.clear(); s.cols = page.cols.clone() }
+                if first { s.cols = page.cols.clone(); s.fresh.clear(); s.relisting = s.rows.len() > 0 }
                 s.left = page.remaining
+                if s.relisting {
+                    // After an outage: keep showing the old rows instead of flashing an empty table.
+                    for r in mut page.rows { s.fresh.push(std.mem.take(mut r)) }
+                    if !last { return }
+                    s.rows.clear(); s.by_uid.clear()
+                    page.rows = std.mem.replace(mut s.fresh, [])
+                    s.relisting = false
+                }
                 for r in mut page.rows { s.put(std.mem.take(mut r)) }
                 s.loading = !last
                 s.error = ""
                 if first || last { s.measure() }
                 s.arrange()
+                if s.open && s.selected() is .None { s.close_drawer(); s.sel = "" }
             }
         }
         .Changes { id, items } => {
@@ -603,7 +613,6 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.load()
         }
         .Fold(n) => s.folded[n] = !s.folded[n]
-        .SideWheel(dy) => s.side_y = clamp(s.side_y - dy, 0.0, s.side_len() - (s.h - TOP_H))
         .Namespace(n) => {
             s.pal = .Closed; s.focus = .Clear
             if s.ns != n { s.ns = move n; s.load() }
@@ -741,6 +750,8 @@ fn App.term_in(mut s: App, e: ui.terminal.PaneInput) {
         .Some(p) => { let q = move p; q.handle_input(e, s.mono, mut acts); s.pane = .Some(move q) }
         .None => s.pane = .None
     }
+    // Copy only when the user asks: a program in a pod may not write to the clipboard.
+    if e is .Copy { for a in acts { if a is .CopyText(t) { s.clip = t.clone() } } }
     s.term_do(move acts)
 }
 
@@ -749,7 +760,6 @@ pub fn App.term_do(mut s: App, move acts: Vec<ui.terminal.PaneAction>) {
         match a {
             .SendBytes(b) => s.term_tx.push_bytes(b.view_of())
             .ResizePty { size, .. } => s.term_size = .Some(size)
-            // Only the user's own copy: a program in a pod may not write to the clipboard.
             _ => ()
         }
     }
@@ -767,14 +777,4 @@ priv fn App.reopen(mut s: App) {
 priv fn step(at: u64, d: i64, len: u64) -> u64 {
     if len == 0 { return 0 }
     std.num.max(0, std.num.min(at.to_i64() + d, len.to_i64() - 1)).to_u64()
-}
-
-/// Height of the sidebar's content.
-pub fn App.side_len(s: App) -> f32 {
-    let n: f32 = 24.0
-    for i in 0..SECTIONS.len() {
-        n += 30.0
-        if !s.folded[i] { for k in s.kinds { if k.section == SECTIONS[i] { n += 27.0 } } }
-    }
-    n
 }

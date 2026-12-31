@@ -67,6 +67,8 @@ priv struct Stream {
     next: str = ""
     first: bool = true
     fails: u64 = 0
+    /// The app shows this stream as failed.
+    told: bool = false
     retry_at: u64 = 0
 }
 
@@ -199,6 +201,8 @@ priv struct Core {
     env: Vec<str>
     dir: str
     generation: u64 = 0
+    /// The proxy stopped answering on its socket: start another.
+    lost: bool = false
     /// The running proxy: none or one.
     proxy: Vec<Proxy> = Vec.new_linear()
     streams: Vec<Stream> = []
@@ -248,6 +252,12 @@ priv fn engine_main(move seat: Seat)
             if stream_ix(st, ev.token.raw) is .Some(i) { pump(mut st, i, mut poller, out) }
         }
         retry_due(mut st, mut poller, out)
+        if st.lost {
+            st.lost = false
+            let ctx = if st.proxy.len() > 0 && st.proxy[0].ready { st.proxy[0].ctx.clone() } else { "" }
+            // The app lists afresh when it hears `Connected` again.
+            if !ctx.is_empty() { close_all(mut st, mut poller); connect(mut st, ctx, out) }
+        }
         reap(mut jobs, false)
     }
     close_all(mut st, mut poller)
@@ -438,7 +448,7 @@ priv fn request(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
     st.streams[i].length = .None
     let why = try { st.streams[i].raw = dial(sock, head, id, mut poller)?; "" }
         catch { std.sys.IoError { kind, .. } => "no answer from kubectl proxy: ${kind.message()}" }
-    if !why.is_empty() { fail_stream(mut st, i, mut poller, out, why) }
+    if !why.is_empty() { st.lost = true; fail_stream(mut st, i, mut poller, out, why) }
 }
 
 priv fn dial(sock: str, head: str, id: u64, mut poller: std.sys.Poller) -> i32
@@ -462,7 +472,10 @@ priv fn fail_stream(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out, 
     let fails = st.streams[i].fails
     let again = !(what is .Doc | .Log)
     // A dropped watch is routine: say so only when it keeps failing.
-    if !(what is .Discovery) && (!(what is .Watching) || fails > 2) { out.send(.Failed { id: st.streams[i].id, message: why.clone(), retry: again }) }
+    if !(what is .Discovery) && (!(what is .Watching) || fails > 2) {
+        st.streams[i].told = true
+        out.send(.Failed { id: st.streams[i].id, message: why.clone(), retry: again })
+    }
     if !again { drop_stream(mut st, i, mut poller); return }
     if !(what is .Watching) { st.streams[i].next = ""; st.streams[i].first = true }
     st.streams[i].retry_at = std.sys.Clock.now() + std.num.min(500_000_000 * (1u64 << std.num.min(fails, 6)), 30_000_000_000)
@@ -488,6 +501,8 @@ priv fn pump(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
     if st.streams[i].rx.len() > MAX_BODY { fail_stream(mut st, i, mut poller, out, "the answer is too large"); return }
     if !st.streams[i].head_done { read_head(mut st.streams[i]) }
     if st.streams[i].head_done && st.streams[i].status == 200 {
+        // Back after an outage. A quiet watch says nothing for a while, so say it here.
+        if st.streams[i].what is .Watching && st.streams[i].told { st.streams[i].told = false; out.send(.Changes { id: st.streams[i].id, items: [] }) }
         if st.streams[i].what is .Watching {
             if !take_changes(mut st.streams[i], out) {
                 // The server forgot our version: list again.
@@ -599,7 +614,7 @@ priv fn finish(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
         if status == 410 && what is .Watching { st.streams[i].what = .List }
         let why = explain(status, st.streams[i].rx.view_of())
         let hint = if st.proxy.len() > 0 { last_line(st.proxy[0].errors.to_str() ?? "") } else { "" }
-        if status >= 500 && !hint.is_empty() { why = "$why ($hint)" }
+        if status >= 500 && !hint.is_empty() && !hint.contains(why) { why = "$why ($hint)" }
         fail_stream(mut st, i, mut poller, out, why)
         return
     }

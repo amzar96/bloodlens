@@ -297,7 +297,7 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
         }
     }
     hair(mut v, "h2")
-    if !s.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", s.error) } }
+    if !s.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", if s.rows.len() > 0 { "This list may be out of date. Trying again. ${s.error}" } else { s.error.clone() }) } }
     if s.shown.len() == 0 && s.error.is_empty() {
         let st = text_style(mut v, muted(), 13.0, ui.FACE_REGULAR)
         let why = if s.phase is .Connecting { "Connecting to ${s.ctx}..." } else if s.loading { "Loading..." }
@@ -320,8 +320,9 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
             let hot = s.rows[r].touched != 0 && s.mono < s.rows[r].touched + FLASH_NS
             let bg = if on { blood().with_alpha(0.20) } else if hot { tone_color(.Busy).with_alpha(0.16) } else { ui.Color.clear() }
             let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { blood().with_alpha(0.26) } else { tint(0.04) }), pad: ui.Insets.xy(12.0, 0.0), animate: true })
-            // Keyed by row, so a highlight stays with its object when the order changes.
-            v.row_ix(r, ui.Box { style: st, h: .Fixed(ROW_H), align: .Center }) { mut v =>
+            // Keyed by place, not by object: `animate` also slides whatever moves, and a new order
+            // would send every row flying.
+            v.row_ix(i, ui.Box { style: st, h: .Fixed(ROW_H), align: .Center }) { mut v =>
                 for c in 0..s.cols.len() {
                     if ws[c] <= 0.0 { continue }
                     let raw = cell(s.rows[r], c)
@@ -349,7 +350,7 @@ fn footer(s: App, mut v: ui.View<Msg>) {
     let small = text_style(mut v, muted(), 11.5, ui.FACE_REGULAR)
     hair(mut v, "h3")
     v.row("foot", ui.Box { style: st, h: .Fixed(FOOT_H - 2.0), gap: 8.0, align: .Center }) { mut v =>
-        let dot = v.style(ui.Style { bg: .Some(tone_color(if s.phase is .Connected { .Ok } else { .Busy })), radius: 3.0, animate: true })
+        let dot = v.style(ui.Style { bg: .Some(tone_color(if !s.error.is_empty() { .Bad } else if s.phase is .Connected { .Ok } else { .Busy })), radius: 3.0, animate: true })
         v.rect("dot", ui.Box { style: dot, w: .Fixed(6.0), h: .Fixed(6.0) })
         v.text("ctx", s.ctx, small)
         if s.loading && s.left > 0 { v.text("more", "${s.left} more to load", small) }

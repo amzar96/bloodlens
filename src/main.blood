@@ -1,4 +1,5 @@
-/// Bloodlens. `bloodlens [context]` connects at once when a context is named.
+/// Bloodlens. `bloodlens [context]` connects at once when a context is named. With
+/// `BLOODLENS_TRACE=1` it prints when the first frame and each list were ready, in Unix milliseconds.
 namespace bloodlens
 
 pub fn main() -> u8 {
@@ -26,6 +27,8 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
     let tty: Vec<Session> = Vec.new_linear()
     let env = child_env()
     let measured = false
+    let trace = std.sys.Env.var("BLOODLENS_TRACE") is .Some(_)
+    let seen: u64 = 0
     let running = true
     while running {
         flush(engine, mut s, r.window_handle(ui.app.MAIN))
@@ -62,6 +65,10 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
                 }
                 s.focus = .Keep
             })
+        if trace {
+            if !measured { std.sys.Stdio.eprintln("${std.sys.Clock.wall().ns / 1_000_000} frame") }
+            if s.rows.len() != seen { seen = s.rows.len(); std.sys.Stdio.eprintln("${std.sys.Clock.wall().ns / 1_000_000} rows $seen${if s.loading { "" } else { " complete" }}") }
+        }
         if !measured {
             r.with_window(ui.app.MAIN) { mut w =>
                 measured = true
