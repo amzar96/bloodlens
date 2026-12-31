@@ -10,6 +10,10 @@ pub enum Deed {
     Shell, Attach, Debug
     Cordon, Uncordon, Drain, NodeShell
     Trigger, Suspend, Resume
+    /// Opens a port of a pod or service on this Mac.
+    Forward
+    /// Of a port forward: open it in the browser, or end it.
+    Visit, Stop
     /// Opens a terminal for this cluster.
     Terminal
     /// Writes a new object, from a place in `CREATE`.
@@ -54,16 +58,20 @@ pub fn create_args(i: u64, ns: str) -> Vec<str> {
 /// What can be done to an object of this kind, the most used first.
 pub fn deeds(k: Kind) -> Vec<Deed> {
     let out: Vec<Deed> = []
+    if k.group == "local" { return [.Visit, .Stop] }
     let core = k.group.is_empty()
-    if core && k.resource == "pods" { out.push(.Shell); out.push(.Attach); out.push(.Debug) }
-    if k.can_scale() { out.push(.Scale) }
-    if k.can_restart() { out.push(.Restart); out.push(.Undo) }
-    if k.group == "batch" && k.resource == "cronjobs" { out.push(.Trigger) }
-    if k.group == "batch" { out.push(.Suspend); out.push(.Resume) }
-    if core && k.resource == "nodes" { out.push(.Cordon); out.push(.Uncordon); out.push(.Drain); out.push(.NodeShell) }
-    out.push(.Edit)
-    out.push(.Delete)
-    if core && k.resource == "pods" { out.push(.Kill) }
+    // The panel shows the first four as buttons.
+    let first: Vec<Deed> = []
+    let rest: Vec<Deed> = []
+    if core && k.resource == "pods" { first.push(.Shell); rest.push(.Attach); rest.push(.Debug); rest.push(.Kill) }
+    if core && k.resource == "nodes" { first.push(.Cordon); first.push(.Drain); rest.push(.Uncordon); rest.push(.NodeShell) }
+    if k.can_scale() { first.push(.Scale) }
+    if k.can_restart() { first.push(.Restart); rest.push(.Undo) }
+    if k.group == "batch" && k.resource == "cronjobs" { first.push(.Trigger) }
+    if k.group == "batch" { rest.push(.Suspend); rest.push(.Resume) }
+    for d in first { out.push(d) }
+    out.push(.Edit); out.push(.Delete)
+    for d in rest { out.push(d) }
     out
 }
 
@@ -75,6 +83,7 @@ pub fn Deed.label(d: Deed) -> str {
         .Shell => "Open a shell in", .Attach => "Attach to", .Debug => "Debug"
         .Cordon => "Cordon", .Uncordon => "Uncordon", .Drain => "Drain", .NodeShell => "Open a shell on"
         .Trigger => "Run now", .Suspend => "Suspend", .Resume => "Resume"
+        .Forward => "Open port", .Visit => "Open in the browser", .Stop => "Stop"
         .Terminal => "Open a terminal for this cluster"
         .Create(i) => "Create ${CREATE[i].0}"
     }
@@ -87,6 +96,7 @@ pub fn Deed.icon(d: Deed) -> str {
         .Shell | .NodeShell | .Terminal => "terminal", .Attach => "cable.connector", .Debug => "ladybug"
         .Cordon => "pause.circle", .Uncordon => "play.circle", .Drain => "arrow.down.to.line"
         .Trigger => "play", .Suspend => "pause", .Resume => "playpause"
+        .Forward => "arrow.left.arrow.right", .Visit => "safari", .Stop => "xmark.circle"
         .Create(_) => "plus"
         _ => "lock.open"
     }
@@ -96,6 +106,9 @@ pub fn Deed.key_hint(d: Deed) -> str { match d { .Shell => "S", .Edit => "E", .D
 
 /// Opening an editor or a terminal changes nothing by itself, so it needs no second yes.
 pub fn Deed.is_quick(d: Deed) -> bool { d is .Edit | .Shell | .Attach | .Terminal | .Create(_) | .Uncordon | .Resume }
+
+/// Changes nothing in the cluster, so the lock doesn't matter.
+pub fn Deed.is_safe(d: Deed) -> bool { d is .Visit | .Stop }
 
 /// Whether several objects can take it at once.
 pub fn Deed.is_bulk(d: Deed) -> bool { d is .Delete | .Kill | .Restart | .Undo | .Cordon | .Uncordon | .Suspend | .Resume | .Trigger }
@@ -112,6 +125,7 @@ pub fn Deed.explain(d: Deed) -> str {
         .NodeShell => "This starts a privileged pod in kube-system and gives you a root shell on the node. The pod is removed when you type exit."
         .Debug => "This adds a temporary busybox container to the pod. It stays listed in the pod until the pod is replaced."
         .Trigger => "This starts one job now. The schedule stays as it is."
+        .Forward => "It opens on this Mac only, and closes when you lock changes, leave the cluster or quit."
         .Suspend => "Nothing new starts until you resume it."
         _ => "Set how many pods should run."
     }

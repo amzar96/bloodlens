@@ -587,6 +587,7 @@ fn footer(s: App, mut v: ui.View<Msg>) {
         icon(mut v, "d", if s.error.is_empty() { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 10.5, ink())
         v.text("ctx", if s.error.is_empty() { "Connected to ${s.at.name}" } else { "Trouble reaching ${s.at.name}" }, small)
         if s.loading && s.left > 0 { v.text("more", "${s.left} more to load", small) }
+        if s.forwards.len() > 0 { v.text("open", "${s.forwards.len()} ${if s.forwards.len() == 1 { "port" } else { "ports" }} open", small) }
         if s.marks.len() > 0 { v.text("marks", "${s.marks.len()} marked", small) }
         v.spacer("s", .Fill, .Hug)
         let lock = v.style(ui.Style { color: .Some(ink()), bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(0.14)), radius: 4.0, pad: ui.Insets.xy(7.0, 0.0), font: font(11.5, ui.FACE_MEDIUM) })
@@ -601,6 +602,7 @@ fn footer(s: App, mut v: ui.View<Msg>) {
 fn health_page(s: App, mut v: ui.View<Msg>, w: f32) {
     v.scroll("health", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(16.0) }) { mut v =>
         let room = w - 32.0
+        if s.charts.len() > 0 { charts(s, mut v, room) }
         let across = std.num.max((room / 138.0).to_u64(), 1)
         let each = (room + 10.0) / across.to_f32() - 10.0
         let g: u64 = 0
@@ -703,7 +705,7 @@ fn drawer(s: App, mut v: ui.View<Msg>, w: f32) {
             tab(s, mut v, "o", "info.circle", "Overview", .Overview)
             tab(s, mut v, "y", "curlybraces", "YAML", .Yaml)
             v.spacer("s", .Fill, .Hug)
-            if s.tab is .Yaml && k.resource == "secrets" { chip(mut v, "r", if s.reveal { "eye.slash" } else { "eye" }, if s.reveal { "Hide values" } else { "Show values" }, false, .Reveal) }
+            if k.resource == "secrets" { chip(mut v, "r", if s.reveal { "eye.slash" } else { "eye" }, if s.reveal { "Hide values" } else { "Show values" }, false, .Reveal) }
         }
         hair(mut v, "h")
         match s.tab { .Overview => overview(s, mut v, i, w), .Yaml => text_pane(s, mut v) }
@@ -726,16 +728,20 @@ fn overview(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
     v.scroll("over", ui.Box { h: .Fill, gap: 5.0, pad: ui.Insets.all(16.0) }) { mut v =>
         let name = text_style(mut v, muted(), 12.5, ui.FACE_REGULAR)
         let value = text_style(mut v, ink(), 12.5, ui.FACE_REGULAR)
+        let room = w - 32.0
+        if s.charts.len() > 0 { charts(s, mut v, room); v.spacer("gap", .Fill, .Fixed(8.0)) }
         for c in 0..s.cols.len() {
             let text = if s.cols[c].name == "Age" && s.rows[i].created > 0 { age(s.rows[i].created, s.wall) } else { cell(s.rows[i], c) }
             if text.is_empty() || text == "<none>" { continue }
             v.row_ix(c, ui.Box { gap: 12.0 }) { mut v =>
-                v.text_box("k", s.cols[c].name, .Fixed(130.0), .Hug, name)
-                v.text_box("v", text, .Fixed(w - 176.0), .Hug, value)
+                v.text_box("k", s.cols[c].name, .Fixed(key_w(room)), .Hug, name)
+                v.text_box("v", text, .Fixed(room - key_w(room) - 12.0), .Hug, value)
             }
         }
-        let head = v.style(ui.Style { color: .Some(ink()), font: font(13.0, ui.FACE_SEMIBOLD), pad: ui.Insets { top: 14.0, bottom: 4.0 } })
-        v.text("eh", "Events", head)
+        for n in 0..s.kin.len() { kin(s, mut v, n, room) }
+        for n in 0..s.details.parts.len() { v.col_at("part", n, ui.Box { gap: 4.0 }) { mut v => part(mut v, s.details.parts[n], room) } }
+        if s.cert.facts.len() > 0 { v.col("cert", ui.Box { gap: 4.0 }) { mut v => part(mut v, s.cert, room) } }
+        section(mut v, "eh", "Events")
         if s.events.len() == 0 { v.text("none", "No recent events", name) }
         for e in 0..s.events.len() {
             let f = s.events[e].split("\t")
@@ -748,6 +754,107 @@ fn overview(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
             }
         }
     }
+}
+
+fn section(mut v: ui.View<Msg>, key: str, title: str) {
+    v.text(key, title, v.style(ui.Style { color: .Some(ink()), font: font(13.0, ui.FACE_SEMIBOLD), pad: ui.Insets { top: 14.0, bottom: 4.0 } }))
+    v.describe_heading()
+}
+
+/// Width of the names at the left of the panel.
+fn key_w(room: f32) -> f32 { std.num.min(room * 0.34, 210.0) }
+
+fn part(mut v: ui.View<Msg>, p: Part, w: f32) {
+    section(mut v, "h", p.title)
+    let kw = key_w(w)
+    let kf = font(12.5, ui.FACE_REGULAR)
+    let dim = text_style(mut v, muted(), 12.5, ui.FACE_REGULAR)
+    for n in 0..p.facts.len() {
+        let f: view Fact = p.facts[n]
+        let color = if f.act is .Some(_) { accent() } else if f.tone is .None { ink() } else { tone_color(f.tone) }
+        let val = v.style(ui.Style { color: .Some(color), font: kf })
+        let key = cut(mut v, f.key, kw - 6.0, kf)
+        let line = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if f.act is .Some(_) { tint(0.07) } else { ui.Color.clear() }), radius: 5.0 })
+        v.row_ix(n, ui.Box { style: line, gap: 12.0 }) { mut v =>
+            v.text_box("k", key, .Fixed(kw), .Hug, dim)
+            v.text_box("v", f.value, .Fixed(w - kw - 12.0), .Hug, val)
+        }
+        if f.act is .Some(m) { v.on_click(m.clone()); v.describe_label("${f.key} ${f.value}") }
+    }
+}
+
+/// Rows of a list inside the panel that show at once.
+const KIN_SHOWN: u64 = 30
+
+fn kin(s: App, mut v: ui.View<Msg>, n: u64, w: f32) {
+    let k: view Kin = s.kin[n]
+    if k.rows.len() == 0 { return }
+    v.col_at("kin", n, ui.Box { gap: 1.0 }) { mut v =>
+        section(mut v, "h", "${k.title}  ${k.rows.len()}")
+        let f = font(12.5, ui.FACE_REGULAR)
+        for r in 0..std.num.min(k.rows.len(), KIN_SHOWN) {
+            let row: view Row = k.rows[r]
+            let tone = health(k.cols, row.cells)
+            let word = named(k.cols, row.cells, "Status")
+            if word.is_empty() { word = named(k.cols, row.cells, "Ready") }
+            if k.kind == "ReplicaSet" { word = "${named(k.cols, row.cells, "Ready")} of ${named(k.cols, row.cells, "Desired")}" }
+            let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(0.07)), radius: 5.0 })
+            v.row_ix(r, ui.Box { style: st, h: .Fixed(25.0), align: .Center }) { mut v =>
+                let name = cut(mut v, row.name, w - 190.0, f)
+                v.text_box("n", name, .Fixed(w - 180.0), .Hug, text_style(mut v, accent(), 12.5, ui.FACE_REGULAR))
+                let state = cut(mut v, word, 116.0, f)
+                v.text_box("s", state, .Fixed(122.0), .Hug, text_style(mut v, tone_color(tone), 12.5, ui.FACE_REGULAR))
+                v.text("a", age(row.created, s.wall), text_style(mut v, muted(), 12.5, ui.FACE_REGULAR))
+            }
+            v.on_click(.Jump(Ref { kind: k.kind.clone(), ns: row.ns.clone(), name: row.name.clone() }))
+            v.describe_label(row.name)
+        }
+        if k.rows.len() > KIN_SHOWN { v.text("more", "and ${k.rows.len() - KIN_SHOWN} more", text_style(mut v, muted(), 12.5, ui.FACE_REGULAR)) }
+    }
+}
+
+const CHART_H: f32 = 64.0
+
+/// CPU, memory and network, side by side.
+fn charts(s: App, mut v: ui.View<Msg>, w: f32) {
+    let shown: Vec<u64> = []
+    for i in 0..s.charts.len() { if s.charts[i].points.len() > 0 || s.charts[i].unit != .Traffic { shown.push(i) } }
+    let each = (w - 10.0 * (shown.len() - 1).to_f32()) / shown.len().to_f32()
+    v.row("charts", ui.Box { gap: 10.0 }) { mut v => for i in shown { chart(s, mut v, i, each) } }
+}
+
+fn chart(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let c: view Chart = s.charts[i]
+    let st = v.style(ui.Style { bg: .Some(if s.over { panel() } else { raised() }), radius: 8.0, pad: ui.Insets.xy(10.0, 9.0) })
+    let top: f32 = 0.0
+    for p in c.points { top = std.num.max(top, p) }
+    let last = if c.points.len() > 0 { c.points[c.points.len() - 1] } else { 0.0 }
+    // What all the nodes have to give, for the overview.
+    let whole: f32 = 0.0
+    if s.over && c.unit != .Traffic { for t in s.room.all { if t.points.len() > 0 { let p = t.points[t.points.len() - 1]; whole += if c.unit is .Cores { p.0 } else { p.1 } } } }
+    v.col_ix(i, ui.Box { style: st, w: .Fixed(w), gap: 3.0 }) { mut v =>
+        v.text("t", c.title, text_style(mut v, soft(), 11.5, ui.FACE_MEDIUM))
+        let now = if c.points.len() == 0 { "..." } else if whole > 0.0 { "${c.unit.show(last)} of ${c.unit.show(whole)}, ${percent(last, whole)}%" } else { c.unit.show(last) }
+        v.text("n", cut(mut v, now, w - 20.0, font(14.0, ui.FACE_SEMIBOLD)), text_style(mut v, ink(), 14.0, ui.FACE_SEMIBOLD))
+        let cw = w - 20.0
+        let points = c.points.clone()
+        v.canvas_static("c", ui.Size { w: cw, h: CHART_H }) { mut x =>
+            x.line(ui.canvas.Pt.new(0.0, CHART_H - 0.5), ui.canvas.Pt.new(cw, CHART_H - 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: tint(0.16) })
+            if points.len() < 2 || top <= 0.0 { return }
+            let step = cw / (points.len() - 1).to_f32()
+            let high = CHART_H - 4.0
+            for n in 1..points.len() {
+                let a = ui.canvas.Pt.new((n - 1).to_f32() * step, CHART_H - 1.0 - high * points[n - 1] / top)
+                let b = ui.canvas.Pt.new(n.to_f32() * step, CHART_H - 1.0 - high * points[n] / top)
+                let area = accent().with_alpha(0.16)
+                x.tri_solid(a, b, ui.canvas.Pt.new(b.x, CHART_H - 1.0), area, 0)
+                x.tri_solid(a, ui.canvas.Pt.new(b.x, CHART_H - 1.0), ui.canvas.Pt.new(a.x, CHART_H - 1.0), area, 0)
+                x.line(a, b, ui.canvas.StrokeStyle { width: 1.6, ink: accent() })
+            }
+        }
+        v.text("s", cut(mut v, if top > 0.0 { "up to ${c.unit.show(top)}, ${c.span}" } else { c.span.clone() }, w - 20.0, font(11.0, ui.FACE_REGULAR)), text_style(mut v, muted(), 11.0, ui.FACE_REGULAR))
+    }
+    v.describe_label("${c.title}: ${c.unit.show(last)} now, ${c.unit.show(top)} at most, ${c.span}")
 }
 
 fn text_pane(s: App, mut v: ui.View<Msg>) {
@@ -848,7 +955,7 @@ fn ask(s: App, mut v: ui.View<Msg>) {
     let aims = s.aims()
     let what = if aims.len() == 0 { "" } else if aims.len() > 1 { "${aims.len()} ${lower(plural(s.kinds[s.kind].kind))}" } else { "${s.kinds[s.kind].kind} ${s.rows[aims[0]].name}" }
     let grave = s.ask is .Delete | .Kill | .Drain
-    let title = if s.ask is .Unlock { "Allow changes?" } else { "${s.ask.label()} $what${if s.ask is .Scale { "" } else { "?" }}" }
+    let title = if s.ask is .Unlock { "Allow changes?" } else if s.ask is .Forward { "Open port ${s.want_forward.port} of ${s.want_forward.res}" } else { "${s.ask.label()} $what${if s.ask is .Scale { "" } else { "?" }}" }
     let yes = if s.ask is .Unlock { "Unlock" } else if s.ask is .Scale { "Scale to ${s.replicas}" } else if s.ask is .NodeShell { "Open shell" } else { "${s.ask.label()}${if grave { "  ⌘↩" } else { "" }}" }
     scrim(mut v, "ask", std.num.max(s.h * 0.24, 40.0)) { mut v =>
         // These take a chord, so a stray Enter can't do them.
@@ -872,6 +979,11 @@ fn ask(s: App, mut v: ui.View<Msg>) {
                     pill(mut v, "more", "+", false, .Replicas(1)); v.describe_label("One pod more")
                 }
                 v.spacer("s", .Fill, .Hug)
+                if s.ask is .Forward {
+                    let spec = search(mut v, 230.0)
+                    v.field("entry", "Port on this Mac, or any", s.entry, spec, { move t => Msg.Entry(move t) })
+                    v.on_key(.Enter, ui.Mods {}, .Yes)
+                }
                 pill(mut v, "no", "Cancel", false, .Back)
                 pill(mut v, "yes", yes, true, .Yes)
             }

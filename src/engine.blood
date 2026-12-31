@@ -20,6 +20,13 @@ pub enum Cmd {
     Stop { id: u64 }
     /// Runs `kubectl` once in the connected context, with `input` on its standard input.
     Run { id: u64, args: Vec<str>, input: str }
+    /// Reads how much pods or nodes use, again and again.
+    Usage { id: u64, path: str, every_s: u64 }
+    /// Keeps `kubectl port-forward` running. `local` is the port on this Mac, 0 for any free one.
+    Forward { id: u64, ns: str, res: str, port: u64, local: u64 }
+    Unforward { id: u64 }
+    /// Prints a certificate as text.
+    Cert { id: u64, pem: str }
     /// Runs `helm` once in the connected context.
     Helm { id: u64, args: Vec<str>, input: str, shape: Shape }
     Quit
@@ -50,6 +57,9 @@ pub enum Ev {
     Failed { id: u64, message: str, retry: bool }
     Ended { id: u64 }
     Ran { id: u64, ok: bool, out: str }
+    Usage { id: u64, items: Vec<Use> }
+    /// Open on this port of this Mac, or closed for now when the port is 0.
+    Forwarded { id: u64, local: u64, why: str }
 }
 
 pub const TABLE_ACCEPT: str = "application/json;as=Table;g=meta.k8s.io;v=v1"
@@ -65,7 +75,7 @@ const MAX_BODY: u64 = 256 * 1024 * 1024
 const WAKE: std.sys.Token = std.sys.Token { raw: std.u64.MAX - 1 }
 
 @derive(Copy, Eq)
-priv enum What { Probe, List, Watching, Doc, Log, Discovery }
+priv enum What { Probe, List, Watching, Doc, Log, Discovery, Usage }
 
 priv struct Stream {
     id: u64
@@ -85,6 +95,8 @@ priv struct Stream {
     /// The app shows this stream as failed.
     told: bool = false
     retry_at: u64 = 0
+    /// Ask again this long after an answer.
+    every: u64 = 0
 }
 
 /// The UI's end of the engine.
@@ -214,6 +226,14 @@ priv struct Proxy {
     errors: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
+/// A port forward that runs, or that waits to start again.
+priv struct Tunnel { id: u64, ns: str, res: str, port: u64, local: u64, due: u64 = 0, open: bool = false, tries: u64 = 0, said: std.bytes.Bytes = std.bytes.Bytes.new(), errors: std.bytes.Bytes = std.bytes.Bytes.new() }
+priv linear struct Child { id: u64, io: std.sys.IoChild }
+
+/// Runs its arguments until standard input closes. It lets go of its own output, so that the end of
+/// the output means the end of the program.
+const HOLD: str = r#""$@" & p=$!; exec >&- 2>&-; cat >/dev/null; kill $p; wait $p"#
+
 priv struct Core {
     env: Vec<str>
     dir: str
@@ -223,6 +243,8 @@ priv struct Core {
     /// The running proxy: none or one.
     proxy: Vec<Proxy> = Vec.new_linear()
     streams: Vec<Stream> = []
+    tunnels: Vec<Tunnel> = []
+    children: Vec<Child> = Vec.new_linear()
     kinds: Vec<Kind> = []
     next_own: u64 = OWN_ID
 }
@@ -262,6 +284,10 @@ priv fn engine_main(move seat: Seat)
                 .Watch { id, path } => open(mut st, mut poller, Stream { id, what: .List, path, accept: TABLE_ACCEPT }, out)
                 .Get { id, path, accept } => open(mut st, mut poller, Stream { id, what: .Doc, path, accept }, out)
                 .Follow { id, path } => open(mut st, mut poller, Stream { id, what: .Log, path, accept: "*/*" }, out)
+                .Usage { id, path, every_s } => open(mut st, mut poller, Stream { id, what: .Usage, path, accept: "application/json", every: every_s * 1_000_000_000 }, out)
+                .Forward { id, ns, res, port, local } => st.tunnels.push(Tunnel { id, ns, res, port, local })
+                .Unforward { id } => end_tunnel(mut st, id)
+                .Cert { id, pem } => start_job(mut jobs, id, "", tool_cmd(st.env, "openssl", ["x509", "-noout", "-text"]), pem, .Text, out)
                 .Stop { id } => {
                     if stream_ix(st, id) is .Some(i) { drop_stream(mut st, i, mut poller) }
                 }
@@ -269,6 +295,7 @@ priv fn engine_main(move seat: Seat)
         }
         if !running { break }
         tend_proxy(mut st, mut poller, out)
+        tend_tunnels(mut st, out)
         for ev in events {
             if stream_ix(st, ev.token.raw) is .Some(i) { pump(mut st, i, mut poller, out) }
         }
@@ -277,12 +304,13 @@ priv fn engine_main(move seat: Seat)
             st.lost = false
             let at = if st.proxy.len() > 0 && st.proxy[0].ready { st.proxy[0].at.clone() } else { Target {} }
             // The app lists afresh when it hears `Connected` again.
-            if !at.name.is_empty() { close_all(mut st, mut poller); connect(mut st, at, out) }
+            if !at.name.is_empty() { close_streams(mut st, mut poller); connect(mut st, at, out) }
         }
         reap(mut jobs, false)
     }
     close_all(mut st, mut poller)
-    let Core { proxy, .. } = move st
+    let Core { proxy, children, .. } = move st
+    std.Vec.drain_with(move children) { move c => { let Child { io, .. } = move c; io.abort() } }
     std.Vec.drain_with(move proxy) { move p => { let Proxy { child, .. } = move p; child.abort() } }
     std.Vec.drain_with(move jobs) { move j => std.sys.Thread.join(move j) }
     std.sync.Channel.release(move cmds)
@@ -296,6 +324,7 @@ priv fn stream_ix(st: Core, id: u64) -> Option<u64> { st.streams.find_index({ s 
 priv fn wait_ns(st: Core, now: u64) -> u64 {
     let out: u64 = 2_000_000_000
     if st.proxy.len() > 0 && !st.proxy[0].ready { return 5_000_000 }
+    for t in st.tunnels { out = std.num.min(out, if t.open { 500_000_000 } else { 50_000_000 }) }
     for s in st.streams {
         if s.raw < 0 { out = std.num.min(out, if s.retry_at > now { s.retry_at - now } else { 0 }) }
     }
@@ -427,7 +456,78 @@ priv fn give_up(mut st: Core, mut poller: std.sys.Poller, why: str, out: Out)
     out.send(.ConnectFailed { at, why: why.clone() })
 }
 
+/// Closes one tunnel and forgets it.
+priv fn end_tunnel(mut st: Core, id: u64) needs { std.sys.Process } {
+    st.tunnels.retain({ t => t.id != id })
+    end_child(mut st, id)
+}
+
+priv fn end_child(mut st: Core, id: u64) needs { std.sys.Process } {
+    let .Some(i) = st.children.find_index({ c => c.id == id }) else { return }
+    let c = st.children.swap_remove(i) catch { NotFound {} => return }
+    let Child { io, .. } = move c
+    io.close_stdin()
+    let _ = io.wait_within(1_000_000_000) catch { std.sys.IoError { .. } => .None }
+    io.abort()
+}
+
+/// Starts tunnels that are due, and notices when one opens or ends. A pod behind a tunnel goes away
+/// with every rollout, so an ended one starts again on the same port.
+priv fn tend_tunnels(mut st: Core, out: Out) needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let now = std.sys.Clock.now()
+    for i in 0..st.tunnels.len() {
+        let id = st.tunnels[i].id
+        let at = st.children.find_index({ c => c.id == id })
+        if at is .None {
+            if st.tunnels[i].due > now || st.proxy.len() == 0 { continue }
+            let t = st.tunnels[i].clone()
+            let cmd = std.sys.command("/bin/sh")
+            for a in ["-c", HOLD, "bloodlens", "kubectl"] { cmd.args.push(a.clone()) }
+            for a in st.proxy[0].at.args() { cmd.args.push(a.clone()) }
+            for a in ["--namespace=${t.ns}", "port-forward", "--address=127.0.0.1", t.res.clone(), "${if t.local == 0 { "" } else { "${t.local}" }}:${t.port}"] { cmd.args.push(a.clone()) }
+            cmd.env = .Some(st.env.clone())
+            st.tunnels[i].said.clear(); st.tunnels[i].errors.clear()
+            try { st.children.push_linear(Child { id, io: std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: true, ..std.sys.SpawnOptions.piped() })? }) }
+                catch { std.sys.IoError { kind, .. } => { st.tunnels[i].due = now + 5_000_000_000; out.send(.Forwarded { id, local: 0, why: "couldn't start kubectl: ${kind.message()}" }) } }
+            continue
+        }
+        let c = at ?? 0
+        // A read that times out means there is nothing new; a read of nothing means the end.
+        let ended = try { st.children[c].io.read_stdout_within(mut st.tunnels[i].said, 0)? == 0 } catch { std.sys.IoError { .. } => false }
+        let _ = st.children[c].io.read_stderr_within(mut st.tunnels[i].errors, 0) catch { std.sys.IoError { .. } => 0 }
+        if !st.tunnels[i].open {
+            let port = forwarded_port(st.tunnels[i].said.to_str() ?? "")
+            if port != 0 { st.tunnels[i].open = true; st.tunnels[i].local = port; st.tunnels[i].tries = 0; out.send(.Forwarded { id, local: port, why: "" }) }
+        }
+        // It prints a line for every connection.
+        if st.tunnels[i].open { st.tunnels[i].said.clear() }
+        if ended {
+            end_child(mut st, id)
+            st.tunnels[i].open = false
+            st.tunnels[i].tries += 1
+            st.tunnels[i].due = now + std.num.min(1_000_000_000 * st.tunnels[i].tries, 15_000_000_000)
+            let why = last_line(st.tunnels[i].errors.to_str() ?? "")
+            out.send(.Forwarded { id, local: 0, why: if why.is_empty() { "the tunnel closed" } else { why } })
+        }
+    }
+}
+
+/// The port in `Forwarding from 127.0.0.1:50604 -> 80`, or 0.
+pub fn forwarded_port(said: str) -> u64 {
+    for l in said.lines() {
+        let f = l.split("127.0.0.1:")
+        if l.starts_with("Forwarding from") && f.len() == 2 { return std.num.parse_u64(f[1].split(" ")[0]) ?? 0 }
+    }
+    0
+}
+
 priv fn close_all(mut st: Core, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Process } {
+    while st.tunnels.len() > 0 { let id = st.tunnels[0].id; end_tunnel(mut st, id) }
+    close_streams(mut st, mut poller)
+}
+
+/// Ends the proxy and all that goes through it. Tunnels stand on their own.
+priv fn close_streams(mut st: Core, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Process } {
     while st.streams.len() > 0 { drop_stream(mut st, st.streams.len() - 1, mut poller) }
     while st.proxy.len() > 0 {
         let p = try { st.proxy.pop_linear()? } catch { NotFound {} => return }
@@ -513,12 +613,14 @@ priv fn fail_stream(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out, 
     let fails = st.streams[i].fails
     let again = !(what is .Doc | .Log)
     // A dropped watch is routine: say so only when it keeps failing.
-    if !(what is .Discovery) && (!(what is .Watching) || fails > 2) {
+    if !(what is .Discovery | .Usage) && (!(what is .Watching) || fails > 2) {
         st.streams[i].told = true
         out.send(.Failed { id: st.streams[i].id, message: why.clone(), retry: again })
     }
     if !again { drop_stream(mut st, i, mut poller); return }
     if !(what is .Watching) { st.streams[i].next = ""; st.streams[i].first = true }
+    // Many clusters have no metrics-server, so don't keep asking for it.
+    if what is .Usage { st.streams[i].retry_at = std.sys.Clock.now() + 60_000_000_000; return }
     st.streams[i].retry_at = std.sys.Clock.now() + std.num.min(500_000_000 * (1u64 << std.num.min(fails, 6)), 30_000_000_000)
 }
 
@@ -691,6 +793,12 @@ priv fn finish(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
             merge_discovery(body.view_of(), mut st.kinds) catch { std.json.Bad { .. } => () }
             out.send(.Kinds(st.kinds.clone()))
             drop_stream(mut st, i, mut poller)
+        }
+        .Usage => {
+            let items = parse_usage(body.view_of()) catch { std.json.Bad { .. } => [] }
+            out.send(.Usage { id, items: move items })
+            st.streams[i].fails = 0
+            st.streams[i].retry_at = std.sys.Clock.now() + st.streams[i].every
         }
     }
 }

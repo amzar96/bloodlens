@@ -1,0 +1,108 @@
+namespace bloodlens
+
+fn kind_of(resource: str) -> Kind {
+    let all = builtin_kinds()
+    all[all.find_index({ k => k.resource == resource }) ?? 0].clone()
+}
+
+fn fact(d: Details, title: str, key: str) -> str {
+    for p in d.parts { if p.title == title { for f in p.facts { if f.key == key { return f.value.clone() } } } }
+    ""
+}
+
+const POD: str = r#"{"metadata":{"name":"w","namespace":"shop","labels":{"app":"web"},"annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{}","a":"b"},"ownerReferences":[{"kind":"ReplicaSet","name":"w-1","uid":"u"}]},
+"spec":{"nodeName":"n1","volumes":[{"name":"v","persistentVolumeClaim":{"claimName":"disk"}},{"name":"x","projected":{"sources":[{"configMap":{"name":"kube-root-ca.crt"}}]}}],
+"containers":[{"name":"app","image":"busybox","ports":[{"containerPort":8080}],"env":[{"name":"PW","valueFrom":{"secretKeyRef":{"name":"pw","key":"p"}}}]}]},
+"status":{"conditions":[{"type":"Ready","status":"False","reason":"Down"}],"containerStatuses":[{"name":"app","ready":false,"restartCount":3,"state":{"waiting":{"reason":"CrashLoopBackOff"}},"lastState":{"terminated":{"reason":"Error","exitCode":137}}}]}}"#
+
+test "a pod's details say what it points to and why it fails" {
+    let d = parse_details(POD, kind_of("pods"), false)
+    assert fact(d, "Points to", "ReplicaSet") == "w-1" && fact(d, "Points to", "Node") == "n1"
+    assert fact(d, "Points to", "PersistentVolumeClaim") == "disk" && fact(d, "Points to", "Secret") == "pw" && fact(d, "Points to", "ConfigMap").is_empty()
+    assert fact(d, "Container app", "State").starts_with("CrashLoopBackOff") && fact(d, "Container app", "Last time").contains("137")
+    assert fact(d, "Container app", "$$PW") == "from Secret pw, p"
+    assert fact(d, "Conditions", "Ready").starts_with("No, Down") && fact(d, "Annotations", "a") == "b"
+    for p in d.parts { for f in p.facts { assert !f.key.contains("last-applied") } }
+}
+
+test "a secret's values stay hidden until asked for" {
+    let body = r#"{"metadata":{"name":"s"},"data":{"pw":"aHVudGVyMg=="}}"#
+    assert fact(parse_details(body, kind_of("secrets"), false), "Data", "pw") == MASK
+    assert fact(parse_details(body, kind_of("secrets"), true), "Data", "pw") == "hunter2"
+}
+
+test "GitOps objects lead to what they deployed" {
+    let k = Kind { group: "argoproj.io", version: "v1alpha1", resource: "applications", kind: "Application", namespaced: true, section: .Custom }
+    let argo = parse_details(r#"{"metadata":{"name":"a","namespace":"argocd"},"status":{"resources":[{"group":"apps","kind":"Deployment","namespace":"shop","name":"web","health":{"status":"Degraded"}}]}}"#, k, false)
+    assert argo.parts[0].facts[0].value == "web" && argo.parts[0].facts[0].tone is .Bad
+    if argo.parts[0].facts[0].act is .Some(.Jump(r)) { assert r.ns == "shop" } else { assert false }
+    let flux = parse_details(r#"{"metadata":{"name":"a","namespace":"flux"},"status":{"inventory":{"entries":[{"id":"shop_web_apps_Deployment","v":"v1"}]}}}"#, k, false)
+    assert flux.parts[0].facts[0].key == "Deployment" && flux.parts[0].facts[0].value == "web"
+}
+
+test "quantities and readings" {
+    assert quantity("250m") == 0.25 && quantity("64Mi") == 67108864.0 && quantity("2") == 2.0 && quantity("5G") == 5e9
+    let body = r#"{"items":[{"metadata":{"name":"p","namespace":"n"},"containers":[{"usage":{"cpu":"2000000n","memory":"1024Ki"}},{"usage":{"cpu":"3m","memory":"2Mi"}}]}]}"#
+    let u = parse_usage(body) catch { std.json.Bad { .. } => [] }
+    assert u.len() == 1 && u[0].key == "n/p" && show_cpu(u[0].cpu) == "5m" && show_mem(u[0].mem) == "3Mi"
+}
+
+test "readings add up, and a pod that is gone stops counting" {
+    let t = Trails {}
+    t.add([Use { key: "a", cpu: 1.0, mem: 1.0 }])
+    t.add([Use { key: "a", cpu: 2.0, mem: 2.0 }, Use { key: "b", cpu: 5.0, mem: 5.0 }])
+    // Newest last: `b` has only the second sample.
+    assert t.sum(["a", "b"]) == [(1.0, 1.0), (7.0, 7.0)]
+    t.add([Use { key: "b", cpu: 6.0, mem: 6.0 }])
+    assert t.last("a") is .None && t.sum(["a", "b"]).len() == 2
+}
+
+test "Prometheus is found by its service, never by a lookalike" {
+    let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Port(s)", wide: false }]
+    let rows: Vec<Row> = [Row { name: "prom-prometheus-node-exporter", ns: "m", cells: ["", "9100/TCP"] }, Row { name: "prom-prometheus-server", ns: "m", cells: ["", "80/TCP"] }]
+    assert find_prometheus(cols, rows) == "/api/v1/namespaces/m/services/prom-prometheus-server:80/proxy/api/v1"
+    assert parse_range(r#"{"data":{"result":[{"values":[[1,"2.5"],[2,"NaN"]]}]}}"#) == [2.5, 0.0]
+}
+
+test "the table gets CPU and memory columns when readings arrive, and keeps its cells in line" {
+    let s = ready()
+    s.apply(.Usage { id: POD_USE_ID, items: [Use { key: "shop/db", cpu: 12.0, mem: 34.0 }] })
+    assert s.cols.len() == 4 && s.use_at == .Some(2)
+    let db = s.by_uid.lookup_str("3") ?? 0
+    assert s.rows[db].cells == ["db", "Running", "12m", "34Mi"]
+    s.apply(.Changes { id: s.table, items: change(.Modified, row("3", "db", "Pending")) })
+    assert s.rows[db].cells == ["db", "Pending", "12m", "34Mi"]
+    s.apply(.Usage { id: POD_USE_ID, items: [Use { key: "shop/db", cpu: 20.0, mem: 34.0 }] })
+    assert s.rows[db].cells[2] == "20m"
+}
+
+test "a link opens the other object once its list is in" {
+    let s = ready()
+    s.update(.Jump(Ref { kind: "Deployment", ns: "shop", name: "web" }))
+    assert s.current_kind().resource == "deployments" && !s.open
+    s.apply(.Page { id: s.table, page: Page { cols: [Col { name: "Name", wide: false }], rows: [row("a", "api", ""), row("w", "web", "")] }, first: true, last: true })
+    assert s.open && s.sel == "w" && s.goal is .None
+}
+
+test "a port opens only when unlocked, and closes with the lock" {
+    let s = ready()
+    s.update(.Forward("service/web", "shop", 80))
+    assert s.ask is .Unlock && s.forwards.len() == 0
+    s.update(.Yes)
+    assert s.ask is .Forward
+    s.update(.Entry("99999")); s.update(.Yes)
+    assert s.forwards.len() == 0 && s.ask is .Forward
+    s.update(.Entry("8080")); s.update(.Yes)
+    assert s.forwards.len() == 1
+    s.apply(.Forwarded { id: s.forwards[0].id, local: 8080, why: "" })
+    assert s.forwards[0].local == 8080
+    s.out.clear()
+    s.update(.Lock)
+    assert s.forwards.len() == 0 && s.out.len() == 1
+    assert forwarded_port("Forwarding from 127.0.0.1:50604 -> 80\nForwarding from [::1]:50604 -> 80\n") == 50604
+}
+
+test "a certificate's text becomes a few facts" {
+    let p = parse_cert("        Issuer: CN=ca\n            Not After : Mar 31 2027 GMT\n        Subject: CN=shop\n            X509v3 Subject Alternative Name: \n                DNS:a.x, DNS:b.x\n")
+    assert p.facts.len() == 4 && p.facts[3].value == "a.x, b.x"
+}

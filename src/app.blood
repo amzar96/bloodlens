@@ -19,6 +19,10 @@ pub const FLASH_NS: u64 = 900_000_000
 const LOG_KEEP: u64 = 20_000
 /// The namespace list has a stream of its own, open for as long as the connection.
 const NS_ID: u64 = 1
+/// So do the readings of CPU and memory.
+const POD_USE_ID: u64 = 2
+const NODE_USE_ID: u64 = 3
+const ROOM_ID: u64 = 4
 /// Warnings kept for the overview.
 const WARN_KEEP: u64 = 100
 
@@ -75,7 +79,16 @@ pub enum Msg {
     TextWheel(f32)
     /// Opens the log of the selected object in the dock.
     Logs
+    /// Opens the log of one container of the selected pod.
+    LogOf(str)
     Dock(DockMsg)
+    /// Goes to another object.
+    Jump(Ref)
+    /// Asks to open a port: `pod/x` or `service/x`, its namespace and port.
+    Forward(str, str, u64)
+    Browse(str)
+    /// The text field of a question.
+    Entry(str)
     Reveal
     Copy
     OpenPal(Pal)
@@ -117,6 +130,12 @@ fn Gauge.set(mut g: Gauge, uid: str, tone: Option<Tone>) {
     }
 }
 pub fn Gauge.total(g: Gauge) -> u64 { g.tones.len() }
+
+/// A port of the cluster that is open on this Mac.
+pub struct Fwd { id: u64 = 0, ns: str = "", res: str = "", port: u64 = 0, local: u64 = 0, error: str = "" }
+
+/// A live list of objects that belong to the one in the details panel.
+pub struct Kin { id: u64, title: str, kind: str, owner: str = "", cols: Vec<Col> = [], rows: Vec<Row> = [] }
 
 pub struct Hit { label: str, hint: str, act: Msg }
 
@@ -237,6 +256,34 @@ pub struct App {
     query: str = ""
     hits: Vec<Hit> = []
     pal_sel: u64 = 0
+
+    details: Details = Details {}
+    details_id: u64 = 0
+    /// The object changed while its details were on their way.
+    details_stale: bool = false
+    cert: Part = Part { title: "" }
+    cert_id: u64 = 0
+    kin: Vec<Kin> = []
+    /// Of the object in the details panel, or of the whole cluster on the overview.
+    charts: Vec<Chart> = []
+    charts_at: u64 = 0
+
+    /// Path of Prometheus's API, when the cluster has one.
+    prom: str = ""
+    prom_id: u64 = 0
+    pod_use: Trails = Trails {}
+    node_use: Trails = Trails {}
+    /// What each node can give.
+    room: Trails = Trails {}
+    /// Where the CPU and memory columns are, when the table has them.
+    use_at: Option<u64> = .None
+
+    forwards: Vec<Fwd> = []
+    want_forward: Fwd = Fwd {}
+    entry: str = ""
+    /// The object to select once the table lists it.
+    goal: Option<Ref> = .None
+    open_url: str = ""
 
     unlocked: bool = false
     ask: Deed = .None
@@ -365,6 +412,7 @@ priv fn App.load(mut s: App) {
     if s.warns_id != 0 { s.out.push(.Stop { id: s.warns_id }) }
     s.gauges.clear(); s.warns.clear(); s.warns_id = 0
     s.close_drawer()
+    s.use_at = .None
     s.rows.clear(); s.by_uid.clear(); s.shown.clear(); s.cols.clear(); s.wants.clear()
     s.loading = true
     s.left = 0
@@ -384,8 +432,10 @@ priv fn App.load(mut s: App) {
         s.warns_id = s.id()
         let base = if s.ns.is_empty() { "/api/v1/events" } else { "/api/v1/namespaces/${url_escape(s.ns)}/events" }
         s.out.push(.Watch { id: s.warns_id, path: "$base?fieldSelector=type%3DWarning" })
+        s.ask_charts()
         return
     }
+    if s.kinds[s.kind].group == "local" { s.list_forwards(); return }
     s.table = s.id()
     let path = s.kinds[s.kind].path(s.ns, "")
     s.out.push(.Watch { id: s.table, path })
@@ -408,6 +458,161 @@ priv fn App.tally(mut s: App, id: u64, verb: Verb, rows: Vec<Row>) -> bool {
         s.gauges[g].set(r.uid, tone)
     }
     true
+}
+
+/// Rows of the lists inside the details panel. False when `id` is none of them.
+priv fn App.kin_rows(mut s: App, id: u64, verb: Verb, rows: Vec<Row>) -> bool {
+    let .Some(k) = s.kin.find_index({ k => k.id == id }) else { return false }
+    for r in rows {
+        if !s.kin[k].owner.is_empty() && r.owner != s.kin[k].owner { continue }
+        let at = s.kin[k].rows.find_index({ x => x.uid == r.uid })
+        if verb is .Deleted { if at is .Some(i) { let _ = s.kin[k].rows.remove(i) catch { NotFound {} => continue } } }
+        else if at is .Some(i) { s.kin[k].rows[i] = r.clone() } else { s.kin[k].rows.push(r.clone()) }
+    }
+    true
+}
+
+/// The key of a row's readings, and where they are.
+priv fn App.is_measured(s: App) -> bool {
+    let k: view Kind = s.kinds[s.kind]
+    k.group.is_empty() && ((k.resource == "pods" && s.pod_use.round > 0) || (k.resource == "nodes" && s.node_use.round > 0))
+}
+
+/// The CPU and memory cells of a row.
+priv fn App.use_cells(s: App, r: Row) -> (str, str) {
+    if s.kinds[s.kind].resource == "pods" {
+        let .Some(u) = s.pod_use.last("${r.ns}/${r.name}") else { return ("", "") }
+        return (show_cpu(u.0), show_mem(u.1))
+    }
+    let .Some(u) = s.node_use.last("/${r.name}") else { return ("", "") }
+    let .Some(all) = s.room.last("/${r.name}") else { return (show_cpu(u.0), show_mem(u.1)) }
+    ("${show_cpu(u.0)} (${percent(u.0, all.0)}%)", "${show_mem(u.1)} (${percent(u.1, all.1)}%)")
+}
+
+/// Adds the two columns to a table that just got its own, before the age.
+priv fn App.add_use_cols(mut s: App) {
+    s.use_at = .None
+    if !s.is_measured() { return }
+    let at = s.cols.find_index({ c => c.name == "Age" }) ?? s.cols.len()
+    s.use_at = .Some(at)
+    let cols: Vec<Col> = []
+    for i in 0..s.cols.len() {
+        if i == at { cols.push(Col { name: "CPU", wide: false }); cols.push(Col { name: "Memory", wide: false }) }
+        cols.push(s.cols[i].clone())
+    }
+    if at == s.cols.len() { cols.push(Col { name: "CPU", wide: false }); cols.push(Col { name: "Memory", wide: false }) }
+    s.cols = move cols
+    if s.sort is .Some(c) { if c >= at { s.sort = .Some(c + 2) } }
+}
+
+priv fn App.add_use_cells(s: App, mut r: Row) {
+    let .Some(at) = s.use_at else { return }
+    let (cpu, mem) = s.use_cells(r)
+    let cells: Vec<str> = []
+    for i in 0..r.cells.len() {
+        if i == at { cells.push(cpu.clone()); cells.push(mem.clone()) }
+        cells.push(r.cells[i].clone())
+    }
+    if at >= r.cells.len() { cells.push(cpu); cells.push(mem) }
+    r.cells = move cells
+}
+
+/// New readings: put them in the table and the charts.
+priv fn App.measured(mut s: App) {
+    if s.is_measured() && s.cols.len() > 0 {
+        if s.use_at is .None {
+            s.add_use_cols()
+            for i in 0..s.rows.len() { let r = s.rows[i].clone(); s.add_use_cells(mut r); s.rows[i] = move r }
+            s.measure()
+        } else if s.use_at is .Some(at) {
+            for i in 0..s.rows.len() {
+                let (cpu, mem) = s.use_cells(s.rows[i])
+                if at + 1 < s.rows[i].cells.len() { s.rows[i].cells[at] = cpu; s.rows[i].cells[at + 1] = mem }
+            }
+        }
+        if s.sort is .Some(c) { if s.use_at == .Some(c) || s.use_at == .Some(c - std.num.min(c, 1)) { s.arrange() } }
+    }
+    if s.prom.is_empty() { s.fill_charts() }
+}
+
+pub fn percent(part: f32, whole: f32) -> u64 { if whole <= 0.0 { 0 } else { (part * 100.0 / whole + 0.5).to_u64() } }
+
+/// Asks Prometheus for the past hour of what is on screen.
+priv fn App.ask_charts(mut s: App) {
+    s.charts_at = s.mono
+    if s.prom.is_empty() { s.fill_charts(); return }
+    let k = s.current_kind()
+    let ask: Vec<(str, Unit, str)> = []
+    if s.over { ask = node_queries("") }
+    else if s.open {
+        let .Some(i) = s.selected() else { return }
+        if k.resource == "nodes" { ask = node_queries(s.rows[i].name) }
+        else if k.resource == "pods" { ask = pod_queries(s.rows[i].ns, s.rows[i].name) }
+        else {
+            let .Some(p) = s.kin.find_index({ k => k.kind == "Pod" }) else { return }
+            if s.kin[p].rows.len() == 0 { return }
+            let names: Vec<str> = []
+            for r in s.kin[p].rows { names.push(r.name.clone()) }
+            // ponytail: past 60 pods the name's own prefix stands for them, or the query would outgrow a URL.
+            ask = pod_queries(s.rows[i].ns, if names.len() > 60 { "${s.rows[i].name}-.*" } else { std.text.join(names, "|") })
+        }
+    }
+    let fresh: Vec<Chart> = []
+    for n in 0..ask.len() {
+        let id = s.id()
+        s.out.push(.Get { id, path: "${s.prom}/query_range?query=${url_escape(ask[n].2)}&start=${s.wall - 3600}&end=${s.wall}&step=60", accept: "application/json" })
+        // The old lines stay until the new ones are in.
+        fresh.push(Chart { title: ask[n].0.clone(), unit: ask[n].1, id, points: if n < s.charts.len() { s.charts[n].points.clone() } else { [] }, span: "past hour" })
+    }
+    s.charts = move fresh
+}
+
+/// Charts from our own readings, for a cluster without Prometheus.
+priv fn App.fill_charts(mut s: App) {
+    let points: Vec<(f32, f32)> = []
+    if s.over { let keys: Vec<str> = []; for t in s.node_use.all { keys.push(t.key.clone()) }; points = s.node_use.sum(keys) }
+    else if s.open {
+        let .Some(i) = s.selected() else { return }
+        let k = s.current_kind()
+        if k.resource == "nodes" && k.group.is_empty() { points = s.node_use.sum(["/${s.rows[i].name}"]) }
+        else {
+            let keys: Vec<str> = []
+            if s.has_logs() { keys.push("${s.rows[i].ns}/${s.rows[i].name}") }
+            else { for n in s.kin { if n.kind == "Pod" { for r in n.rows { keys.push("${r.ns}/${r.name}") } } } }
+            points = s.pod_use.sum(keys)
+        }
+    }
+    s.charts.clear()
+    if points.len() == 0 { return }
+    let cpu = Chart { title: "CPU", unit: .Cores, id: 0, span: "since you connected" }
+    let mem = Chart { title: "Memory", unit: .Memory, id: 0, span: "since you connected" }
+    for p in points { cpu.points.push(p.0); mem.points.push(p.1) }
+    s.charts = [move cpu, move mem]
+}
+
+// Port forwards ------------------------------------------------------------------------------------
+
+/// Fills the table with the open ports, when that is the page.
+priv fn App.list_forwards(mut s: App) {
+    if s.over || s.kinds.len() == 0 || s.kinds[s.kind].group != "local" { return }
+    s.cols = [Col { name: "Name", wide: false }, Col { name: "Port", wide: false }, Col { name: "On this Mac", wide: false }, Col { name: "Status", wide: false }]
+    s.rows.clear(); s.by_uid.clear()
+    for f in s.forwards.clone() {
+        let here = if f.local == 0 { "" } else { "localhost:${f.local}" }
+        let state = if !f.error.is_empty() { "Reconnecting: ${f.error}" } else if f.local == 0 { "Pending" } else { "Active" }
+        let r = Row { uid: "${f.id}", ns: f.ns.clone(), name: f.res.clone(), cells: ["${f.ns}/${f.res}", "${f.port}", here, state] }
+        r.hay = lower(std.text.join(r.cells, " "))
+        s.put(move r)
+    }
+    s.loading = false
+    s.measure()
+    s.arrange()
+}
+
+priv fn App.stop_forwards(mut s: App) {
+    for f in s.forwards { s.out.push(.Unforward { id: f.id }) }
+    s.forwards.clear()
+    s.list_forwards()
 }
 
 priv fn App.put(mut s: App, move row: Row) {
@@ -478,8 +683,13 @@ priv fn App.keep_selected_visible(mut s: App) {
 // Drawer -------------------------------------------------------------------------------------------
 
 priv fn App.stop_text(mut s: App) {
-    for id in [s.text_id, s.events_id] { if id != 0 { s.out.push(.Stop { id }) } }
-    s.text_id = 0; s.events_id = 0
+    for id in [s.text_id, s.events_id, s.details_id] { if id != 0 { s.out.push(.Stop { id }) } }
+    s.text_id = 0; s.events_id = 0; s.details_id = 0
+    for k in s.kin { s.out.push(.Stop { id: k.id }) }
+    s.kin.clear(); s.charts.clear()
+    s.details = Details {}
+    s.details_stale = false
+    s.cert = Part { title: "" }; s.cert_id = 0
     s.text = Text { across: s.across() }
     s.text_loading = false
     s.text_error = ""
@@ -503,6 +713,8 @@ priv fn App.load_tab(mut s: App) {
     match s.tab {
         .Overview => {
             s.events.clear()
+            s.ask_details()
+            if k.group.is_empty() && (k.resource == "pods" || k.resource == "nodes") { s.ask_charts() }
             s.events_id = s.id()
             let base = if ns.is_empty() { "/api/v1/events" } else { "/api/v1/namespaces/${url_escape(ns)}/events" }
             s.out.push(.Watch { id: s.events_id, path: "$base?fieldSelector=${url_escape("involvedObject.uid=${s.sel}")}" })
@@ -512,6 +724,35 @@ priv fn App.load_tab(mut s: App) {
             s.text_loading = true
             s.out.push(.Get { id: s.text_id, path: k.path(ns, name), accept: YAML_ACCEPT })
         }
+    }
+}
+
+priv fn App.ask_details(mut s: App) {
+    if s.details_id != 0 { s.details_stale = true; return }
+    let .Some(i) = s.selected() else { return }
+    s.details_stale = false
+    s.details_id = s.id()
+    s.out.push(.Get { id: s.details_id, path: s.kinds[s.kind].path(s.rows[i].ns, s.rows[i].name), accept: "application/json" })
+}
+
+/// Watches the objects that belong to this one, unless they are being watched already.
+priv fn App.watch_kin(mut s: App) {
+    let .Some(i) = s.selected() else { return }
+    if s.kin.len() > 0 { return }
+    let ns = s.rows[i].ns.clone()
+    let k = s.current_kind()
+    let want: Vec<(str, str, str, str)> = []
+    if !s.details.selector.is_empty() && k.has_pods() {
+        let sel = "?labelSelector=${url_escape(s.details.selector)}"
+        want.push(("Pods", "Pod", "/api/v1/namespaces/${url_escape(ns)}/pods$sel", ""))
+        if k.resource == "deployments" { want.push(("Revisions", "ReplicaSet", "/apis/apps/v1/namespaces/${url_escape(ns)}/replicasets$sel", s.sel.clone())) }
+    }
+    if k.group.is_empty() && k.resource == "nodes" { want.push(("Pods", "Pod", "/api/v1/pods?fieldSelector=${url_escape("spec.nodeName=${s.rows[i].name}")}", "")) }
+    if k.resource == "cronjobs" { want.push(("Jobs", "Job", "/apis/batch/v1/namespaces/${url_escape(ns)}/jobs", s.sel.clone())) }
+    for w in want {
+        let id = s.id()
+        s.kin.push(Kin { id, title: w.0.clone(), kind: w.1.clone(), owner: w.3.clone() })
+        s.out.push(.Watch { id, path: w.2.clone() })
     }
 }
 
@@ -558,6 +799,12 @@ pub fn App.apply(mut s: App, move ev: Ev) {
             s.phase = .Connected
             s.connect_ms = ms
             s.out.push(.Watch { id: NS_ID, path: "/api/v1/namespaces" })
+            s.out.push(.Usage { id: POD_USE_ID, path: "/apis/metrics.k8s.io/v1beta1/pods", every_s: 15 })
+            s.out.push(.Usage { id: NODE_USE_ID, path: "/apis/metrics.k8s.io/v1beta1/nodes", every_s: 15 })
+            // Nodes describe themselves at length, and what they can give rarely changes.
+            s.out.push(.Usage { id: ROOM_ID, path: "/api/v1/nodes?resourceVersion=0", every_s: 600 })
+            s.prom_id = s.id()
+            s.out.push(.Get { id: s.prom_id, path: "/api/v1/services?includeObject=Metadata&resourceVersion=0", accept: TABLE_ACCEPT })
             s.load()
         }
         .ConnectFailed { at, why } => if !(s.phase is .Picking) && at == s.at {
@@ -580,12 +827,16 @@ pub fn App.apply(mut s: App, move ev: Ev) {
                 if first { s.warn_cols = page.cols.clone(); s.warns.clear() }
                 let _ = s.tally(id, .Added, page.rows)
                 if last { s.warns.sort_by({ a, b => a.created.cmp(b.created) }) }
+            } else if s.kin.find_index({ k => k.id == id }) is .Some(k) {
+                if first { s.kin[k].cols = page.cols.clone(); s.kin[k].rows.clear() }
+                let _ = s.kin_rows(id, .Added, page.rows)
+                if last && s.kin[k].kind == "Pod" && s.charts.len() == 0 { s.ask_charts() }
             } else if s.gauges.find_index({ g => g.id == id }) is .Some(g) {
                 if first { let kind = s.gauges[g].kind; s.gauges[g] = Gauge { kind, id, cols: page.cols.clone() } }
                 s.gauges[g].ready = last
                 let _ = s.tally(id, .Added, page.rows)
             } else if id == s.table {
-                if first { s.cols = page.cols.clone(); s.fresh.clear(); s.relisting = s.rows.len() > 0 }
+                if first { s.cols = page.cols.clone(); s.add_use_cols(); s.fresh.clear(); s.relisting = s.rows.len() > 0 }
                 s.left = page.remaining
                 if s.relisting {
                     // After an outage: keep showing the old rows instead of flashing an empty table.
@@ -595,12 +846,20 @@ pub fn App.apply(mut s: App, move ev: Ev) {
                     page.rows = std.mem.replace(mut s.fresh, [])
                     s.relisting = false
                 }
-                for r in mut page.rows { s.put(std.mem.take(mut r)) }
+                for r in mut page.rows { s.add_use_cells(mut r); s.put(std.mem.take(mut r)) }
                 s.loading = !last
                 s.error = ""
                 if first || last { s.measure() }
                 s.arrange()
                 if s.open && s.selected() is .None { s.close_drawer(); s.sel = "" }
+                if s.goal.clone() is .Some(g) {
+                    if s.rows.find_index({ r => r.name == g.name && (g.ns.is_empty() || r.ns.is_empty() || r.ns == g.ns) }) is .Some(r) {
+                        s.goal = .None
+                        s.sel = s.rows[r].uid.clone()
+                        s.keep_selected_visible()
+                        s.reopen()
+                    } else if last { s.goal = .None; s.say("${g.kind} ${g.name} isn't in this cluster", true) }
+                }
             }
         }
         .Changes { id, items } => {
@@ -613,12 +872,14 @@ pub fn App.apply(mut s: App, move ev: Ev) {
             } else if id == s.events_id {
                 for c in items { for r in c.page.rows { s.events.push(event_line(s.event_cols, r)) } }
             } else if id != s.table {
-                for c in items { if !s.tally(id, c.verb, c.page.rows) { break } }
+                for c in items { if !s.tally(id, c.verb, c.page.rows) && !s.kin_rows(id, c.verb, c.page.rows) { break } }
             } else {
                 for c in mut items { for r in mut c.page.rows {
                     if c.verb is .Deleted { s.remove(r.uid); continue }
                     let row = std.mem.take(mut r)
                     row.touched = s.mono
+                    s.add_use_cells(mut row)
+                    if s.open && row.uid == s.sel && s.tab is .Overview { s.ask_details() }
                     s.put(move row)
                 } }
                 s.error = ""
@@ -631,6 +892,22 @@ pub fn App.apply(mut s: App, move ev: Ev) {
                 s.text_loading = false
                 s.raw = strip_managed(body)
                 s.show_yaml()
+            } else if id == s.details_id {
+                s.details_id = 0
+                let k = s.current_kind()
+                s.details = parse_details(body, k, s.reveal)
+                s.watch_kin()
+                if s.details.pems.len() > 0 && s.cert.facts.len() == 0 {
+                    s.cert_id = s.id()
+                    s.out.push(.Cert { id: s.cert_id, pem: s.details.pems[0].clone() })
+                }
+                if s.details_stale { s.ask_details() }
+            } else if id == s.prom_id {
+                let page = try { parse_table(body)? } catch { std.json.Bad { .. } => return }
+                s.prom = find_prometheus(page.cols, page.rows)
+                if !s.prom.is_empty() && (s.over || s.open) { s.ask_charts() }
+            } else if s.charts.find_index({ c => c.id == id }) is .Some(c) {
+                s.charts[c].points = parse_range(body)
             } else { let _ = s.dock_doc(id, body) }
         }
         .Lines { id, lines } => { let _ = s.dock_lines(id, lines) }
@@ -638,10 +915,26 @@ pub fn App.apply(mut s: App, move ev: Ev) {
             if id == s.table { s.error = move message; s.loading = false }
             else if s.gauges.find_index({ g => g.id == id }) is .Some(g) { s.gauges[g].error = move message }
             else if s.dock_failed(id, message) { }
+            else if id == s.details_id { s.details_id = 0 }
+            else if s.charts.find_index({ c => c.id == id }) is .Some(_) {
+                // Prometheus is there but doesn't answer, or isn't allowed: use our own readings.
+                s.prom = ""; s.fill_charts()
+            }
             else if id == s.text_id { s.text_loading = false; s.text_error = move message }
         }
         .Ended { .. } => ()
-        .Ran { id, ok, out } => if !s.dock_ran(id, ok, out) { s.say(short(out), !ok) }
+        .Usage { id, items } => {
+            if id == POD_USE_ID { s.pod_use.add(items) } else if id == NODE_USE_ID { s.node_use.add(items) } else { s.room.add(items) }
+            s.measured()
+        }
+        .Forwarded { id, local, why } => {
+            let .Some(i) = s.forwards.find_index({ f => f.id == id }) else { return }
+            if local != 0 && s.forwards[i].local != local { s.say("${s.forwards[i].res} is on localhost:$local", false) }
+            if local != 0 { s.forwards[i].local = local }
+            s.forwards[i].error = move why
+            s.list_forwards()
+        }
+        .Ran { id, ok, out } => if id == s.cert_id { if ok { s.cert = parse_cert(out) } } else if !s.dock_ran(id, ok, out) { s.say(short(out), !ok) }
     }
 }
 
@@ -751,7 +1044,10 @@ priv fn App.run(mut s: App, verb: [str], tail: [str], done: str) {
 
 pub fn App.update(mut s: App, move msg: Msg) {
     match move msg {
-        .Tick => if s.toast_until != 0 && s.mono > s.toast_until { s.toast_until = 0 }
+        .Tick => {
+            if s.toast_until != 0 && s.mono > s.toast_until { s.toast_until = 0 }
+            if !s.prom.is_empty() && s.charts.len() > 0 && s.mono > s.charts_at + 60_000_000_000 { s.ask_charts() }
+        }
         .Sized(w, h) => {
             s.w = w; s.h = h; s.clamp_y()
             if s.across() != s.text.across { s.text.across = s.across(); s.text.rewrap() }
@@ -829,6 +1125,8 @@ pub fn App.update(mut s: App, move msg: Msg) {
         }
         .Row(r) => if r < s.rows.len() {
             s.focus = .Clear
+            // A port forward has no details, only things to do.
+            if s.kinds[s.kind].group == "local" { s.update(.Menu(r)); return }
             s.sel = s.rows[r].uid.clone()
             s.reopen()
         }
@@ -871,8 +1169,22 @@ pub fn App.update(mut s: App, move msg: Msg) {
             let k = s.current_kind()
             if k.has_pods() { let (ns, name) = (s.rows[i].ns.clone(), s.rows[i].name.clone()); s.open_logs(k, ns, name, "") }
         }
+        .LogOf(c) => if s.selected() is .Some(i) { let k = s.current_kind(); let (ns, name) = (s.rows[i].ns.clone(), s.rows[i].name.clone()); s.open_logs(k, ns, name, c) }
         .Dock(m) => s.dock_do(move m)
-        .Reveal => { s.reveal = !s.reveal; s.show_yaml() }
+        .Jump(r) => {
+            let .Some(k) = s.kinds.find_index({ k => k.kind == r.kind && k.group != "local" }) else { s.say("This cluster has no list of ${r.kind} objects", true); return }
+            if s.kinds[k].namespaced && !s.ns.is_empty() && !r.ns.is_empty() && s.ns != r.ns { s.ns = r.ns.clone() }
+            s.update(.Kind(k))
+            s.goal = .Some(move r)
+        }
+        .Forward(res, ns, port) => {
+            s.want_forward = Fwd { res: move res, ns: move ns, port }
+            s.entry = ""
+            s.update(.Ask(.Forward))
+        }
+        .Browse(url) => s.open_url = move url
+        .Entry(t) => s.entry = move t
+        .Reveal => { s.reveal = !s.reveal; if s.tab is .Yaml { s.show_yaml() } else { s.ask_details() } }
         .Copy => {
             s.clip = if s.open && s.tab is .Yaml { std.text.join(s.text.lines, "\n") }
                 else if s.selected() is .Some(i) { s.rows[i].name.clone() } else { "" }
@@ -899,7 +1211,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.focus = .Clear
             s.after = .None
             if a is .Unlock { s.ask = a; return }
-            if !(a is .Terminal | .Create(_)) {
+            if !(a is .Terminal | .Create(_) | .Forward) {
                 let aims = s.aims()
                 if aims.len() == 0 || deeds(s.current_kind()).find_index({ d => d == a }) is .None { return }
                 if aims.len() > 1 && !a.is_bulk() { s.say("${a.label()} works on one object at a time", true); return }
@@ -907,6 +1219,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
                 let (_, want) = pair(named(s.cols, s.rows[aims[0]].cells, "Ready"))
                 s.replicas = want.to_i64()
             }
+            if a.is_safe() { s.perform(a); return }
             if !s.unlocked { s.ask = .Unlock; s.after = a; return }
             s.ask = a
             if a.is_quick() { s.update(.Yes) }
@@ -922,6 +1235,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
             // An open shell or editor could still change things.
             let i: u64 = 0
             while i < s.docks.len() { if s.docks[i].kind is .Term { s.dock_close(i) } else { i += 1 } }
+            s.stop_forwards()
             s.unlocked = false
             s.say("Changes locked", false)
         }
@@ -938,10 +1252,27 @@ priv fn App.perform(mut s: App, d: Deed) {
             if CREATE[i].1.is_empty() { s.docks[s.dock].busy = 0 } else { s.out.push(.Run { id, args: create_args(i, s.ns), input: "" }) }
             return
         }
+        .Forward => {
+            let local = std.num.parse_u64(s.entry.trim()) ?? 0
+            if (!s.entry.trim().is_empty() && local == 0) || local > 65535 { s.say("\"${s.entry}\" isn't a port. Use a number up to 65535, or leave it empty.", true); s.ask = .Forward; return }
+            let f = s.want_forward.clone()
+            f.id = s.id()
+            s.out.push(.Forward { id: f.id, ns: f.ns.clone(), res: f.res.clone(), port: f.port, local })
+            s.forwards.push(move f)
+            s.list_forwards()
+            return
+        }
         _ => ()
     }
     let aims = s.aims()
     if aims.len() == 0 { return }
+    if d is .Visit | .Stop {
+        let uid = s.rows[aims[0]].uid.clone()
+        let .Some(i) = s.forwards.find_index({ f => "${f.id}" == uid }) else { return }
+        if d is .Stop { s.out.push(.Unforward { id: s.forwards[i].id }); let _ = s.forwards.remove(i) catch { NotFound {} => return }; s.sel = ""; s.list_forwards() }
+        else if s.forwards[i].local != 0 { s.open_url = "http://localhost:${s.forwards[i].local}" }
+        return
+    }
     let r = s.rows[aims[0]].clone()
     let k = s.current_kind()
     match d {
@@ -994,7 +1325,12 @@ priv fn App.reopen(mut s: App) {
 priv fn App.leave(mut s: App) {
     s.close_drawer()
     while s.docks.len() > 0 { s.dock_close(0) }
+    s.forwards.clear()
     s.marks.clear()
+    s.prom = ""; s.prom_id = 0
+    s.pod_use = Trails {}; s.node_use = Trails {}; s.room = Trails {}
+    s.use_at = .None
+    s.goal = .None
     s.pal = .Closed
     s.ask = .None
     s.after = .None

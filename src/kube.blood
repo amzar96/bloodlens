@@ -55,6 +55,7 @@ Network|networking.k8s.io|v1|ingresses|Ingress|n
 Network|networking.k8s.io|v1|networkpolicies|NetworkPolicy|n
 Network|discovery.k8s.io|v1|endpointslices|EndpointSlice|n
 Network|networking.k8s.io|v1|ingressclasses|IngressClass|c
+Network|local||forwards|PortForward|c
 Storage||v1|persistentvolumeclaims|PersistentVolumeClaim|n
 Storage||v1|persistentvolumes|PersistentVolume|c
 Storage|storage.k8s.io|v1|storageclasses|StorageClass|c
@@ -108,6 +109,7 @@ pub fn Kind.icon(k: Kind) -> str {
         "networkpolicies" => "lock.shield"
         "endpointslices" => "link"
         "ingressclasses" => "tag"
+        "forwards" => "arrow.left.arrow.right"
         "persistentvolumeclaims" => "externaldrive.badge.checkmark"
         "persistentvolumes" => "externaldrive"
         "storageclasses" => "internaldrive"
@@ -172,6 +174,8 @@ pub struct Row {
     name: str = ""
     /// Creation time, in seconds since 1970. 0 when unknown.
     created: i64 = 0
+    /// Uid of the object that owns this one.
+    owner: str = ""
     cells: Vec<str> = []
     /// Everything the filter looks at, in lower case.
     hay: str = ""
@@ -209,6 +213,13 @@ priv fn read_meta(mut p: std.json.Pull, mut row: Row, mut rv: str) fails { std.j
         else if std.json.key_eq(key, "namespace") { row.ns = p.read_str()? }
         else if std.json.key_eq(key, "uid") { row.uid = p.read_str()? }
         else if std.json.key_eq(key, "resourceVersion") { rv = p.read_str()? }
+        else if std.json.key_eq(key, "ownerReferences") && p.peek_kind()? is .Array {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_object()?
+                while p.next_field_key()? is .Some(k2) { if std.json.key_eq(k2, "uid") && row.owner.is_empty() { row.owner = p.read_str()? } else { p.skip_value()? } }
+            }
+        }
         else if std.json.key_eq(key, "creationTimestamp") { row.created = epoch(read_opt_str(mut p)?) }
         else { p.skip_value()? }
     }
@@ -463,7 +474,7 @@ pub fn parse_contexts(body: [u8]) -> Contexts fails { std.json.Bad } {
 
 // Time ---------------------------------------------------------------------------------------------
 
-priv fn epoch(s: str) -> i64 {
+fn epoch(s: str) -> i64 {
     try { std.time.parse_rfc3339(s)?.ns / 1_000_000_000 } catch { std.Malformed { .. } => 0 }
 }
 

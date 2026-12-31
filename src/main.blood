@@ -135,6 +135,7 @@ priv fn tend_tty(mut tty: Vec<Session>, mut s: App, env: [str]) needs { pty.PtyS
 /// Carries out what the last update asked for.
 priv fn flush(e: Engine, mut s: App, window: u64) needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.os.Libc } {
     if s.ask_files { s.ask_files = false; pick_files(mut s) }
+    if !s.open_url.is_empty() { let url = std.mem.take(mut s.open_url); ui.desktop.open_url(url) catch { _ => s.say("Couldn't open $url", true) } }
     if s.want_paste { s.want_paste = false; if ui.engine.host_clipboard_read(window) is .Some(t) { s.update(.Dock(.Pasted(t))) } }
     if !s.save_name.is_empty() { save_text(mut s) }
     if s.save {

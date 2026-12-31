@@ -27,7 +27,7 @@ test "a truncated body fails instead of giving a short list" {
 
 test "paths can't be escaped by a hostile name" {
     let ks = builtin_kinds()
-    assert ks.len() == 29 && ks[0].path("kube-system", "a") == "/api/v1/namespaces/kube-system/pods/a"
+    assert ks.len() == 30 && ks[0].path("kube-system", "a") == "/api/v1/namespaces/kube-system/pods/a"
     assert ks[1].path("", "") == "/apis/apps/v1/deployments"
     assert ks[0].path("../x", "a?b/c") == "/api/v1/namespaces/..%2Fx/pods/a%3Fb%2Fc"
     assert ks[1].arg() == "deployments.v1.apps"

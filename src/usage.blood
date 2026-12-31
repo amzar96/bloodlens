@@ -1,0 +1,189 @@
+/// CPU and memory: from metrics-server for the tables, and from Prometheus, when the cluster has
+/// it, for the past hour.
+namespace bloodlens
+
+/// What a pod or node uses, or what a node has to give.
+@derive(std.Default)
+pub struct Use {
+    /// `namespace/name`, or `/name` for a node.
+    key: str = ""
+    /// Thousandths of a core.
+    cpu: f32 = 0.0
+    /// Mebibytes.
+    mem: f32 = 0.0
+    pods: f32 = 0.0
+}
+
+/// Samples kept per object. One arrives every 15 seconds.
+const TRAIL_KEEP: u64 = 60
+
+pub struct Trail { key: str, seen: u64, points: Vec<(f32, f32)> }
+
+pub struct Trails { at: Map<str, u64> = Map.new(), all: Vec<Trail> = [], round: u64 = 0 }
+
+pub fn Trails.add(mut t: Trails, items: Vec<Use>) {
+    t.round += 1
+    for u in items {
+        if t.at.lookup_str(u.key) is .Some(i) {
+            t.all[i].seen = t.round
+            t.all[i].points.push((u.cpu, u.mem))
+            if t.all[i].points.len() > TRAIL_KEEP { t.all[i].points.drop_front(1) }
+        } else {
+            t.at.insert(u.key.clone(), t.all.len())
+            t.all.push(Trail { key: u.key.clone(), seen: t.round, points: [(u.cpu, u.mem)] })
+        }
+    }
+    // Pods come and go: forget the gone ones now and then.
+    if t.all.len() > items.len() * 2 + 50 {
+        let round = t.round
+        t.all.retain({ x => x.seen == round })
+        t.at.clear()
+        for i in 0..t.all.len() { t.at.insert(t.all[i].key.clone(), i) }
+    }
+}
+
+/// The latest sample, unless the object is gone.
+pub fn Trails.last(t: Trails, key: str) -> Option<(f32, f32)> {
+    let .Some(i) = t.at.lookup_str(key) else { return .None }
+    let n = t.all[i].points.len()
+    if t.all[i].seen != t.round || n == 0 { return .None }
+    .Some(t.all[i].points[n - 1])
+}
+
+/// Several objects added up, sample by sample, newest last.
+pub fn Trails.sum(t: Trails, keys: Vec<str>) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let longest: u64 = 0
+    for k in keys { if t.at.lookup_str(k) is .Some(i) { if t.all[i].seen == t.round { longest = std.num.max(longest, t.all[i].points.len()) } } }
+    for _ in 0..longest { out.push((0.0, 0.0)) }
+    for k in keys {
+        let .Some(i) = t.at.lookup_str(k) else { continue }
+        if t.all[i].seen != t.round { continue }
+        let p: view Vec<(f32, f32)> = t.all[i].points
+        let skip = out.len() - p.len()
+        for n in 0..p.len() { out[skip + n] = (out[skip + n].0 + p[n].0, out[skip + n].1 + p[n].1) }
+    }
+    out
+}
+
+/// A Kubernetes quantity in its base unit: `250m` is 0.25, `64Mi` is 67108864.
+pub fn quantity(s: str) -> f64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    while n < b.len() && ((b[n] >= '0' && b[n] <= '9') || b[n] == '.' || b[n] == '-' || b[n] == '+') { n += 1 }
+    let v = std.num.parse_f64(s[0..n]) ?? 0.0
+    match s[n..s.len()] {
+        "n" => v / 1e9, "u" => v / 1e6, "m" => v / 1e3
+        "k" => v * 1e3, "M" => v * 1e6, "G" => v * 1e9, "T" => v * 1e12, "P" => v * 1e15
+        "Ki" => v * 1024.0, "Mi" => v * 1048576.0, "Gi" => v * 1073741824.0, "Ti" => v * 1099511627776.0, "Pi" => v * 1125899906842624.0
+        _ => v
+    }
+}
+
+priv fn add_use(n: std.json.DocNode, mut u: Use) {
+    u.cpu += (quantity(node_str(n, "cpu")) * 1000.0).to_f32()
+    u.mem += (quantity(node_str(n, "memory")) / 1048576.0).to_f32()
+}
+
+/// Reads a PodMetricsList, a NodeMetricsList, or a plain NodeList for what each node can give.
+pub fn parse_usage(body: [u8]) -> Vec<Use> fails { std.json.Bad } {
+    let out: Vec<Use> = []
+    let doc = std.json.Doc.parse_bytes(body)?
+    let .Some(items) = doc.root().get("items") else { return out }
+    let it = items.elems()
+    while it.next(items) is .Some(o) {
+        let .Some(meta) = o.get("metadata") else { continue }
+        let u = Use { key: "${node_str(meta, "namespace")}/${node_str(meta, "name")}" }
+        if o.get("usage") is .Some(x) { add_use(x, mut u) }
+        if o.get("containers") is .Some(cs) {
+            let ci = cs.elems()
+            while ci.next(cs) is .Some(c) { if c.get("usage") is .Some(x) { add_use(x, mut u) } }
+        }
+        if o.get("status") is .Some(st) { if st.get("allocatable") is .Some(x) { add_use(x, mut u); u.pods = quantity(node_str(x, "pods")).to_f32() } }
+        out.push(move u)
+    }
+    out
+}
+
+pub fn show_cpu(milli: f32) -> str { "${(milli + 0.5).to_u64()}m" }
+pub fn show_mem(mib: f32) -> str { "${(mib + 0.5).to_u64()}Mi" }
+
+/// One decimal while small.
+fn brief(v: f32) -> str {
+    if v >= 100.0 { return "${(v + 0.5).to_u64()}" }
+    let t = (v * 10.0 + 0.5).to_u64()
+    if t % 10 == 0 { "${t / 10}" } else { "${t / 10}.${t % 10}" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Unit { Cores, Memory, Traffic }
+
+/// A value for people: cores in thousandths while below one, memory and traffic in a fitting unit.
+pub fn Unit.show(u: Unit, v: f32) -> str {
+    match u {
+        .Cores => if v < 1000.0 { "${(v + 0.5).to_u64()}m" } else { "${brief(v / 1000.0)} cores" }
+        .Memory => if v < 1024.0 { "${brief(v)} MiB" } else { "${brief(v / 1024.0)} GiB" }
+        // KiB a second.
+        .Traffic => if v < 1024.0 { "${brief(v)} KiB/s" } else { "${brief(v / 1024.0)} MiB/s" }
+    }
+}
+
+// Prometheus ---------------------------------------------------------------------------------------
+
+/// Which of the cluster's services is Prometheus, as the path of its API through the Kubernetes
+/// API, or nothing. The names are those that the usual charts and operators give it.
+pub fn find_prometheus(cols: Vec<Col>, rows: Vec<Row>) -> str {
+    for want in ["prometheus-operated", "prometheus-k8s", "kube-prometheus-prometheus", "prometheus-server", "prometheus"] {
+        for r in rows {
+            if r.name != want && !r.name.ends_with("-$want") { continue }
+            // `9090:30090/TCP,8080/TCP`
+            let port = std.num.parse_u64(named(cols, r.cells, "Port(s)").split(",")[0].split("/")[0].split(":")[0]) ?? 0
+            if port == 0 { continue }
+            return "/api/v1/namespaces/${r.ns}/services/${r.name}:$port/proxy/api/v1"
+        }
+    }
+    ""
+}
+
+/// The queries for a set of pods. Some container runtimes report each container and some only the
+/// whole pod, hence the two halves.
+pub fn pod_queries(ns: str, pods: str) -> Vec<(str, Unit, str)> {
+    let who = "namespace=\"$ns\",pod=~\"$pods\""
+    [
+        ("CPU", .Cores, "1000*(sum(rate(container_cpu_usage_seconds_total{$who,container!=\"\",image!=\"\"}[5m])) or sum(rate(container_cpu_usage_seconds_total{$who}[5m])))")
+        ("Memory", .Memory, "(sum(container_memory_working_set_bytes{$who,container!=\"\",image!=\"\"}) or sum(container_memory_working_set_bytes{$who}))/1048576")
+        ("Network", .Traffic, "sum(rate(container_network_receive_bytes_total{$who}[5m])+rate(container_network_transmit_bytes_total{$who}[5m]))/1024")
+    ]
+}
+
+/// The queries for one node, or for all of them when `node` is empty.
+pub fn node_queries(node: str) -> Vec<(str, Unit, str)> {
+    let n = if node.is_empty() { "" } else { ",node=\"$node\"" }
+    [
+        ("CPU", .Cores, "1000*sum(rate(node_cpu_seconds_total{mode!~\"idle|iowait|steal\"$n}[5m]))")
+        ("Memory", .Memory, "(sum(node_memory_MemTotal_bytes{job!=\"\"$n})-sum(node_memory_MemAvailable_bytes{job!=\"\"$n}))/1048576")
+        ("Network", .Traffic, "sum(rate(node_network_receive_bytes_total{device!~\"lo|veth.*|docker.*|br.*|cni.*\"$n}[5m])+rate(node_network_transmit_bytes_total{device!~\"lo|veth.*|docker.*|br.*|cni.*\"$n}[5m]))/1024")
+    ]
+}
+
+/// The first series of a range query. Empty when there is none.
+pub fn parse_range(body: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    try {
+        let doc = std.json.Doc.parse_bytes(body)?
+        let .Some(data) = doc.root().get("data") else { return out }
+        let .Some(all) = data.get("result") else { return out }
+        let .Some(first) = all.at(0) else { return out }
+        let .Some(vals) = first.get("values") else { return out }
+        let it = vals.elems()
+        while it.next(vals) is .Some(p) {
+            let .Some(v) = p.at(1) else { continue }
+            let x = std.num.parse_f64(v.as_str() ?? "") ?? 0.0
+            // `NaN` is a string here, and draws nowhere.
+            out.push(if x >= 0.0 && x < 1e15 { x.to_f32() } else { 0.0 })
+        }
+    } catch { std.json.Bad { .. } => () }
+    out
+}
+
+pub struct Chart { title: str, unit: Unit, id: u64, points: Vec<f32> = [], span: str = "" }

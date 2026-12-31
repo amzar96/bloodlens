@@ -1,0 +1,315 @@
+/// Reads one object for the details panel: what it points to, its containers, its conditions, its
+/// labels. It follows field names that every kind shares, so custom resources work as well.
+namespace bloodlens
+
+pub struct Fact { key: str, value: str, tone: Tone = .None, act: Option<Msg> = .None }
+pub struct Part { title: str, facts: Vec<Fact> = [] }
+
+/// Another object, by the name of its kind.
+@derive(Eq, Show)
+pub struct Ref { kind: str, ns: str, name: str }
+
+pub struct Details {
+    parts: Vec<Part> = []
+    /// Selects this object's pods, when it has some.
+    selector: str = ""
+    /// Certificates in PEM form.
+    pems: Vec<str> = []
+    images: Vec<str> = []
+}
+
+const REFS_MAX: u64 = 80
+
+pub fn parse_details(body: str, k: Kind, reveal: bool) -> Details {
+    let out = Details {}
+    try {
+        let doc = std.json.Doc.parse_bytes(body)?
+        let root = doc.root()
+        let meta = root.get("metadata") ?? root
+        let ns = node_str(meta, "namespace")
+        let refs: Vec<(Ref, str)> = []
+        links(root, "", ns, 0, mut refs)
+        let to = Part { title: "Points to" }
+        for r in refs { to.facts.push(Fact { key: r.0.kind.clone(), value: r.0.name.clone(), act: .Some(.Jump(r.0.clone())), tone: tone_of(r.1) }) }
+        let spec = root.get("spec") ?? root
+        let status = root.get("status") ?? root
+        if k.resource == "services" { service(spec, k, ns, node_str(meta, "name"), mut out) }
+        if k.resource == "ingresses" { ingress(spec, mut out) }
+        if k.resource == "nodes" { node(spec, status, mut out) }
+        out.parts.push(move to)
+        boxes(root, spec, status, k, ns, node_str(meta, "name"), mut out)
+        conditions(status, mut out)
+        if k.group.is_empty() && (k.resource == "secrets" || k.resource == "configmaps") { data(root, k.resource == "secrets", reveal, mut out) }
+        texts(meta, "labels", "Labels", mut out)
+        texts(meta, "annotations", "Annotations", mut out)
+        out.selector = if k.resource == "pods" || k.resource == "networkpolicies" { "" } else { parse_selector(body) }
+    } catch { std.json.Bad { .. } => () }
+    out.parts.retain({ p => p.facts.len() > 0 })
+    out
+}
+
+priv fn add(mut refs: Vec<(Ref, str)>, kind: str, ns: str, name: str, state: str) {
+    // Kubernetes gives every pod this one.
+    if name.is_empty() || kind.is_empty() || name == "kube-root-ca.crt" || refs.len() >= REFS_MAX { return }
+    let r = Ref { kind: kind.clone(), ns: ns.clone(), name: name.clone() }
+    if refs.find_index({ x => x.0 == r }) is .None { refs.push((r, state.clone())) }
+}
+
+/// The kind that a plain string field names.
+priv fn named_kind(key: str) -> str {
+    match key {
+        "nodeName" => "Node", "serviceAccountName" => "ServiceAccount", "claimName" => "PersistentVolumeClaim", "volumeName" => "PersistentVolume"
+        "storageClassName" => "StorageClass", "secretName" => "Secret", "ingressClassName" => "IngressClass", "priorityClassName" => "PriorityClass"
+        "serviceName" => "Service", "gatewayClassName" => "GatewayClass", "runtimeClassName" => "RuntimeClass"
+        _ => ""
+    }
+}
+
+/// The kind of an object field that holds only a name.
+priv fn held_kind(key: str) -> str {
+    match key {
+        "configMap" | "configMapKeyRef" | "configMapRef" => "ConfigMap"
+        "secretKeyRef" | "secretRef" | "imagePullSecrets" => "Secret"
+        "service" => "Service", "scaleTargetRef" => "Deployment", "secretStoreRef" => "SecretStore"
+        _ => ""
+    }
+}
+
+/// Collects every object that `n` names.
+priv fn links(n: std.json.DocNode, key: str, ns: str, depth: u64, mut refs: Vec<(Ref, str)>) {
+    if depth > 24 || refs.len() >= REFS_MAX { return }
+    if n.is_array() { let it = n.elems(); while it.next(n) is .Some(x) { links(x, key, ns, depth + 1, mut refs) }; return }
+    if !n.is_object() { return }
+    if depth > 0 {
+        let name = node_str(n, "name")
+        let own = node_str(n, "kind")
+        let kind = if own.is_empty() { held_kind(key) } else { own }
+        let where = node_str(n, "namespace")
+        // Argo CD tells how each resource of an application does.
+        let state = if n.get("health") is .Some(h) { node_str(h, "status") } else { node_str(n, "status") }
+        add(mut refs, kind, if where.is_empty() { ns.clone() } else { where }, name, state)
+        // Flux lists what it applied as `namespace_name_group_kind`.
+        if key == "entries" { let f = node_str(n, "id").split("_"); if f.len() == 4 { add(mut refs, f[3], f[0], f[1], "") } }
+    }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let k = f.key_str()
+        if k == "managedFields" || k == "labels" || k == "annotations" || (depth == 0 && k == "data") { continue }
+        if f.value.as_str() is .Some(t) { add(mut refs, named_kind(k), ns, t, "") } else { links(f.value, k, ns, depth + 1, mut refs) }
+    }
+}
+
+/// `a: 1, b: 2` from an object of plain values.
+priv fn flat(n: std.json.DocNode) -> str {
+    let out: Vec<str> = []
+    let it = n.fields()
+    while it.next(n) is .Some(f) { out.push("${f.key_str()} ${f.value.as_str() ?? f.value.encode()}") }
+    std.text.join(out, ", ")
+}
+
+priv fn number(n: std.json.DocNode, key: str) -> u64 { if n.get(key) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
+
+priv fn texts(meta: std.json.DocNode, key: str, title: str, mut out: Details) {
+    let .Some(n) = meta.get(key) else { return }
+    let p = Part { title: title.clone() }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let k = f.key_str()
+        // A copy of the whole object, which for a Secret holds its values.
+        if k == "kubectl.kubernetes.io/last-applied-configuration" { continue }
+        p.facts.push(Fact { key: k, value: clip(clean_line(f.value.as_str() ?? ""), 400) })
+    }
+    out.parts.push(move p)
+}
+
+/// At most `most` bytes, never ending inside a character.
+fn clip(t: str, most: u64) -> str {
+    if t.len() <= most { return t.clone() }
+    let b: [u8] = t
+    let n = most
+    while n > 0 && b[n] >= 128 && b[n] < 192 { n -= 1 }
+    "${t[0..n]}…"
+}
+
+priv fn conditions(status: std.json.DocNode, mut out: Details) {
+    let .Some(list) = status.get("conditions") else { return }
+    let p = Part { title: "Conditions" }
+    let it = list.elems()
+    while it.next(list) is .Some(c) {
+        let kind = node_str(c, "type")
+        let on = node_str(c, "status") == "True"
+        // These report a problem when true, all others when false.
+        let bad = kind.ends_with("Pressure") || kind.contains("Fail") || kind.contains("Unavailable") || kind.contains("Error") || kind == "Stalled" || kind.contains("Limited")
+        let why = node_str(c, "reason")
+        let msg = node_str(c, "message")
+        let text = if on { "Yes" } else { "No" }
+        if !why.is_empty() { text.push(", $why") }
+        if !msg.is_empty() { text.push(". ${clip(clean_line(msg), 300)}") }
+        p.facts.push(Fact { key: kind, value: text, tone: if on != bad { .Ok } else if node_str(c, "status") == "Unknown" { .Busy } else { .Bad } })
+    }
+    out.parts.push(move p)
+}
+
+priv fn service(spec: std.json.DocNode, k: Kind, ns: str, name: str, mut out: Details) {
+    let .Some(list) = spec.get("ports") else { return }
+    let p = Part { title: "Ports" }
+    let it = list.elems()
+    while it.next(list) is .Some(x) {
+        let port = number(x, "port")
+        let to = if x.get("targetPort") is .Some(t) { t.as_str() ?? t.encode() } else { "" }
+        let label = node_str(x, "name")
+        let udp = node_str(x, "protocol") == "UDP"
+        p.facts.push(Fact { key: if label.is_empty() { "Port" } else { label }, value: "$port to $to${if udp { " UDP" } else { ", forward to this Mac" }}", act: if udp { .None } else { .Some(.Forward("service/$name", ns.clone(), port)) } })
+    }
+    out.parts.push(move p)
+}
+
+priv fn ingress(spec: std.json.DocNode, mut out: Details) {
+    let p = Part { title: "Addresses" }
+    let safe = spec.get("tls") is .Some(_)
+    let .Some(rules) = spec.get("rules") else { return }
+    let it = rules.elems()
+    while it.next(rules) is .Some(r) {
+        let host = node_str(r, "host")
+        let .Some(http) = r.get("http") else { continue }
+        let .Some(paths) = http.get("paths") else { continue }
+        let pi = paths.elems()
+        while pi.next(paths) is .Some(x) {
+            let to = ""
+            if x.get("backend") is .Some(b) { if b.get("service") is .Some(sv) { to = node_str(sv, "name") } }
+            let url = "${if safe { "https" } else { "http" }}://$host${node_str(x, "path")}"
+            // A rule without a host, or for `*.x`, has no address to open.
+            p.facts.push(Fact { key: to, value: url.clone(), act: if host.is_empty() || host.contains("*") { .None } else { .Some(.Browse(url)) } })
+        }
+    }
+    out.parts.push(move p)
+}
+
+priv fn node(spec: std.json.DocNode, status: std.json.DocNode, mut out: Details) {
+    let p = Part { title: "Node" }
+    if status.get("nodeInfo") is .Some(i) {
+        for (key, label) in [("osImage", "System"), ("kernelVersion", "Kernel"), ("containerRuntimeVersion", "Runtime"), ("architecture", "Processor")] { p.facts.push(Fact { key: label.clone(), value: node_str(i, key) }) }
+    }
+    if status.get("allocatable") is .Some(a) { for key in ["cpu", "memory", "ephemeral-storage", "pods"] { p.facts.push(Fact { key: "Room for $key", value: tidy(node_str(a, key)) }) } }
+    if spec.get("taints") is .Some(ts) { let it = ts.elems(); while it.next(ts) is .Some(t) { p.facts.push(Fact { key: "Taint", value: "${node_str(t, "key")} ${node_str(t, "value")} ${node_str(t, "effect")}", tone: .Busy }) } }
+    out.parts.push(move p)
+}
+
+/// `8023464Ki` as `7.7 GiB`.
+priv fn tidy(q: str) -> str { if q.ends_with("Ki") || q.ends_with("Mi") { Unit.Memory.show((quantity(q) / 1048576.0).to_f32()) } else { q.clone() } }
+
+/// One part for each container.
+priv fn boxes(root: std.json.DocNode, spec: std.json.DocNode, status: std.json.DocNode, k: Kind, ns: str, name: str, mut out: Details) {
+    // A pod has them itself; a workload in its template; a CronJob one level deeper.
+    let holder = spec
+    if spec.get("jobTemplate") is .Some(j) { if j.get("spec") is .Some(x) { holder = x } }
+    if holder.get("template") is .Some(t) { if t.get("spec") is .Some(x) { holder = x } }
+    let pod = k.group.is_empty() && k.resource == "pods"
+    let _ = root
+    for (list_key, status_key, word) in [("initContainers", "initContainerStatuses", "First runs"), ("containers", "containerStatuses", "Container"), ("ephemeralContainers", "ephemeralContainerStatuses", "Debug container")] {
+        let .Some(list) = holder.get(list_key) else { continue }
+        let it = list.elems()
+        while it.next(list) is .Some(c) {
+            let cname = node_str(c, "name")
+            let p = Part { title: "$word $cname" }
+            if pod { if status.get(status_key) is .Some(all) { let si = all.elems(); while si.next(all) is .Some(st) { if node_str(st, "name") == cname { state(st, mut p) } } } }
+            let image = node_str(c, "image")
+            out.images.push(image.clone())
+            p.facts.push(Fact { key: "Image", value: image })
+            if c.get("ports") is .Some(ps) {
+                let pi = ps.elems()
+                while pi.next(ps) is .Some(x) {
+                    let port = number(x, "containerPort")
+                    let label = node_str(x, "name")
+                    let tcp = node_str(x, "protocol") != "UDP"
+                    p.facts.push(Fact { key: if label.is_empty() { "Port" } else { "Port $label" }, value: "$port${if pod && tcp { ", forward to this Mac" } else { "" }}", act: if pod && tcp { .Some(.Forward("pod/$name", ns.clone(), port)) } else { .None } })
+                }
+            }
+            if c.get("resources") is .Some(r) {
+                if r.get("requests") is .Some(x) { p.facts.push(Fact { key: "Asks for", value: flat(x) }) }
+                if r.get("limits") is .Some(x) { p.facts.push(Fact { key: "Limit", value: flat(x) }) }
+            }
+            for (key, label) in [("livenessProbe", "Alive check"), ("readinessProbe", "Ready check"), ("startupProbe", "Start check")] { if c.get(key) is .Some(x) { p.facts.push(Fact { key: label.clone(), value: clip(probe(x), 200) }) } }
+            if c.get("volumeMounts") is .Some(ms) { let mi = ms.elems(); while mi.next(ms) is .Some(m) { let path = node_str(m, "mountPath"); if !path.starts_with("/var/run/secrets/kubernetes.io") { p.facts.push(Fact { key: "Mount", value: "$path from ${node_str(m, "name")}" }) } } }
+            if c.get("env") is .Some(es) { let ei = es.elems(); while ei.next(es) is .Some(e) { p.facts.push(Fact { key: "$$${node_str(e, "name")}", value: from_where(e) }) } }
+            if pod && !(status_key.starts_with("init")) { p.facts.push(Fact { key: "Log", value: "Show", act: .Some(.LogOf(cname)) }) }
+            out.parts.push(move p)
+        }
+    }
+}
+
+priv fn probe(x: std.json.DocNode) -> str {
+    if x.get("httpGet") is .Some(h) { return "HTTP ${node_str(h, "path")} on ${if h.get("port") is .Some(p) { p.as_str() ?? p.encode() } else { "" }}, every ${number(x, "periodSeconds")}s" }
+    if x.get("tcpSocket") is .Some(h) { return "TCP on ${if h.get("port") is .Some(p) { p.as_str() ?? p.encode() } else { "" }}, every ${number(x, "periodSeconds")}s" }
+    if x.get("exec") is .Some(h) { if h.get("command") is .Some(c) { return "Runs ${c.encode()}" } }
+    if x.get("grpc") is .Some(h) { return "gRPC on ${number(h, "port")}" }
+    ""
+}
+
+/// An environment variable's value, or the place it comes from. A Secret's value is never fetched.
+priv fn from_where(e: std.json.DocNode) -> str {
+    if e.get("valueFrom") is .Some(f) {
+        for (key, word) in [("secretKeyRef", "Secret"), ("configMapKeyRef", "ConfigMap")] { if f.get(key) is .Some(x) { return "from $word ${node_str(x, "name")}, ${node_str(x, "key")}" } }
+        if f.get("fieldRef") is .Some(x) { return "from ${node_str(x, "fieldPath")}" }
+        if f.get("resourceFieldRef") is .Some(x) { return "from ${node_str(x, "resource")}" }
+        return ""
+    }
+    clip(clean_line(node_str(e, "value")), 200)
+}
+
+priv fn state(st: std.json.DocNode, mut p: Part) {
+    let ready = if st.get("ready") is .Some(r) { r.as_bool() ?? false } else { false }
+    if st.get("state") is .Some(s) {
+        if s.get("running") is .Some(_) { p.facts.push(Fact { key: "State", value: if ready { "Running" } else { "Running, not ready" }, tone: if ready { .Ok } else { .Busy } }) }
+        if s.get("waiting") is .Some(w) { let why = node_str(w, "reason"); p.facts.push(Fact { key: "State", value: "$why ${clip(clean_line(node_str(w, "message")), 300)}", tone: tone_of(why) }) }
+        if s.get("terminated") is .Some(t) { ended(t, "State", mut p) }
+    }
+    let n = number(st, "restartCount")
+    if n > 0 { p.facts.push(Fact { key: "Restarts", value: "$n", tone: .Busy }) }
+    if st.get("lastState") is .Some(l) { if l.get("terminated") is .Some(t) { ended(t, "Last time", mut p) } }
+}
+
+priv fn ended(t: std.json.DocNode, key: str, mut p: Part) {
+    let why = node_str(t, "reason")
+    let code = number(t, "exitCode")
+    p.facts.push(Fact { key: key.clone(), value: "$why, exit code $code ${clip(clean_line(node_str(t, "message")), 300)}", tone: if code == 0 { .Done } else { .Bad } })
+}
+
+/// The entries of a ConfigMap or Secret. A Secret's values show only when asked for.
+priv fn data(root: std.json.DocNode, secret: bool, reveal: bool, mut out: Details) {
+    let p = Part { title: "Data" }
+    if root.get("data") is .Some(n) {
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            let raw = f.value.as_str() ?? ""
+            let k = f.key_str()
+            if !secret { p.facts.push(Fact { key: k, value: clip(raw, 2000) }); continue }
+            // A certificate is public, unlike the key beside it.
+            let text = if reveal || k.ends_with(".crt") { decode(raw) } else { "" }
+            if k.ends_with(".crt") && text.contains("BEGIN CERTIFICATE") { out.pems.push(text.clone()) }
+            p.facts.push(Fact { key: k, value: if reveal { clip(text, 2000) } else { MASK } })
+        }
+    }
+    out.parts.push(move p)
+}
+
+priv fn decode(raw: str) -> str {
+    let b = std.enc.base64_decode_vec(raw, .Standard) catch { std.Malformed { .. } => return "" }
+    std.text.from_utf8(b) ?? "${b.len()} bytes that aren't text"
+}
+
+/// The lines of `openssl x509 -text` that people ask about.
+pub fn parse_cert(text: str) -> Part {
+    let p = Part { title: "Certificate" }
+    let names = false
+    for l in text.lines() {
+        let t = l.trim()
+        if names { p.facts.push(Fact { key: "Names", value: t.replace("DNS:", "").replace("IP Address:", "") }); names = false }
+        if t.starts_with("Subject: ") { p.facts.push(Fact { key: "For", value: t[9..t.len()].clone() }) }
+        if t.starts_with("Issuer: ") { p.facts.push(Fact { key: "Signed by", value: t[8..t.len()].clone() }) }
+        if t.starts_with("Not Before: ") { p.facts.push(Fact { key: "Valid from", value: t[12..t.len()].clone() }) }
+        if t.starts_with("Not After : ") { p.facts.push(Fact { key: "Valid until", value: t[12..t.len()].clone() }) }
+        names = t.contains("Subject Alternative Name")
+    }
+    p
+}
