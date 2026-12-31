@@ -1,0 +1,73 @@
+namespace bloodlens
+
+const TABLE: str = r#"{"kind":"Table","metadata":{"resourceVersion":"460","continue":"tok","remainingItemCount":6},
+"columnDefinitions":[{"name":"Name","priority":0},{"name":"Restarts","priority":0},{"name":"IP","priority":1}],
+"rows":[{"cells":["coredns",3,null],"object":{"metadata":{"name":"coredns","namespace":"kube-system","uid":"u1",
+"creationTimestamp":"2026-12-31T18:49:47Z","managedFields":[{"a":{"b":[1,2,{"c":"}"}]}}]}}}]}"#
+
+test "a table page keeps columns, cells of any type, and paging" {
+    let p = parse_table(TABLE)?
+    assert p.cols.len() == 3 && p.cols[2].wide && !p.cols[0].wide
+    assert p.rows.len() == 1 && p.rows[0].name == "coredns" && p.rows[0].ns == "kube-system"
+    assert p.rows[0].cells[1] == "3" && p.rows[0].cells[2] == ""
+    assert p.rows[0].created == 1798742987
+    assert p.rv == "460" && p.next == "tok" && p.remaining == 6
+}
+
+test "watch lines carry their verb, and an error has no rows" {
+    let c = parse_watch(r#"{"type":"DELETED","object":{"kind":"Table","metadata":{"resourceVersion":"9"},"columnDefinitions":null,"rows":[{"cells":["a"],"object":{"metadata":{"name":"a","uid":"u"}}}]}}"#)?
+    assert c.verb == .Deleted && c.page.rows[0].uid == "u" && c.page.rv == "9"
+    let e = parse_watch(r#"{"type":"ERROR","object":{"kind":"Status","code":410}}"#)?
+    assert e.verb == .Error && e.page.rows.len() == 0
+}
+
+test "a truncated body fails instead of giving a short list" {
+    assert (try parse_table(TABLE[0..300])).is_err()
+}
+
+test "paths can't be escaped by a hostile name" {
+    let ks = builtin_kinds()
+    assert ks.len() == 29 && ks[0].path("kube-system", "a") == "/api/v1/namespaces/kube-system/pods/a"
+    assert ks[1].path("", "") == "/apis/apps/v1/deployments"
+    assert ks[0].path("../x", "a?b/c") == "/api/v1/namespaces/..%2Fx/pods/a%3Fb%2Fc"
+    assert ks[1].arg() == "deployments.v1.apps"
+}
+
+test "ages read like kubectl's" {
+    assert age(0, 50) == "" && age(100, 145) == "45s" && age(0 + 1, 331) == "5m30s"
+    assert age(1, 1 + 3600 * 5 + 60) == "5h1m" && age(1, 1 + 86400 * 3 + 3600) == "3d1h" && age(1, 1 + 86400 * 90) == "90d"
+    assert age(100, 50) == "0s"
+}
+
+test "status words" {
+    assert tone_of("Running") == .Ok && tone_of("CrashLoopBackOff") == .Bad && tone_of("Init:0/1") == .Busy
+    assert tone_of("ErrImagePull") == .Bad && tone_of("Completed") == .Done && tone_of("web-1") == .None
+    assert ready_tone("0/1") == .Busy && ready_tone("2/2") == .None && ready_tone("x") == .None
+    assert cmp_cell("9", "10") == .Less && cmp_cell("b", "a") == .Greater
+}
+
+test "managedFields goes, its neighbours stay" {
+    let y = "metadata:\n  labels:\n    a: b\n  managedFields:\n  - apiVersion: v1\n    fieldsV1:\n      f:x: {}\n  name: web\nspec:\n  a: 1\n"
+    assert strip_managed(y) == "metadata:\n  labels:\n    a: b\n  name: web\nspec:\n  a: 1\n"
+}
+
+test "a masked secret leaks no value, block scalars and kubectl's annotation included" {
+    let y = "apiVersion: v1\ndata:\n  pw: aHVudGVyMg==\n  cert: |\n    aHVudGVyMg==\n\n    aHVudGVyMg==\nkind: Secret\nmetadata:\n  annotations:\n    kubectl.kubernetes.io/last-applied-configuration: |\n      {\"data\":{\"pw\":\"aHVudGVyMg==\"}}\n  name: db\nstringData: {x: aHVudGVyMg==}\ntype: Opaque\n"
+    let m = mask_secret(y)
+    assert !m.contains("aHVudGVyMg")
+    assert m.contains("  pw: ${MASK}\n") && m.contains("kind: Secret\n") && m.contains("  name: db\n") && m.contains("type: Opaque")
+}
+
+test "contexts join their cluster's server" {
+    let c = parse_contexts(r#"{"current-context":"b","clusters":[{"name":"k","cluster":{"server":"https://x"}}],"contexts":[{"name":"b","context":{"cluster":"k","user":"u","namespace":"n"}}]}"#)?
+    assert c.current == "b" && c.items[0].server == "https://x" && c.items[0].ns == "n"
+}
+
+test "discovery adds custom kinds once and skips what can't be watched" {
+    let ks = builtin_kinds()
+    let n = ks.len()
+    let doc = r#"{"items":[{"metadata":{"name":"apps"},"versions":[{"version":"v1","resources":[{"resource":"deployments","responseKind":{"kind":"Deployment"},"scope":"Namespaced","verbs":["list","watch"]}]}]},
+{"metadata":{"name":"argoproj.io"},"versions":[{"version":"v1","resources":[{"resource":"rollouts","responseKind":{"kind":"Rollout"},"scope":"Namespaced","verbs":["list","watch"]},{"resource":"x","responseKind":{"kind":"X"},"scope":"Cluster","verbs":["create"]}]},{"version":"v1alpha1","resources":[{"resource":"rollouts","responseKind":{"kind":"Rollout"},"scope":"Namespaced","verbs":["list","watch"]}]}]}]}"#
+    merge_discovery(doc, mut ks)?
+    assert ks.len() == n + 1 && ks[n].version == "v1" && ks[n].section == .Custom && ks[n].namespaced
+}

@@ -1,0 +1,460 @@
+/// Pure Kubernetes logic: no I/O, so every function here is tested without a cluster.
+///
+/// Lists use the server's Table format, the one `kubectl get` prints. The server picks the columns,
+/// so one code path covers every kind, custom resources included.
+namespace bloodlens
+
+/// A resource type the server can list.
+@derive(Eq, Show)
+pub struct Kind {
+    group: str
+    version: str
+    resource: str
+    kind: str
+    namespaced: bool
+    section: Section
+}
+
+@derive(Copy, Eq, Show)
+pub enum Section { Workloads, Config, Network, Storage, Cluster, Access, Custom }
+
+pub const SECTIONS: [Section; 7] = [.Workloads, .Config, .Network, .Storage, .Cluster, .Access, .Custom]
+
+pub fn Section.label(s: Section) -> str {
+    match s {
+        .Workloads => "Workloads"
+        .Config => "Config"
+        .Network => "Network"
+        .Storage => "Storage"
+        .Cluster => "Cluster"
+        .Access => "Access"
+        .Custom => "Custom"
+    }
+}
+
+/// Kinds shown before discovery answers, so the sidebar is complete in the first frame.
+pub fn builtin_kinds() -> Vec<Kind> {
+    let out: Vec<Kind> = []
+    let add = "
+Workloads||v1|pods|Pod|n
+Workloads|apps|v1|deployments|Deployment|n
+Workloads|apps|v1|statefulsets|StatefulSet|n
+Workloads|apps|v1|daemonsets|DaemonSet|n
+Workloads|apps|v1|replicasets|ReplicaSet|n
+Workloads|batch|v1|jobs|Job|n
+Workloads|batch|v1|cronjobs|CronJob|n
+Config||v1|configmaps|ConfigMap|n
+Config||v1|secrets|Secret|n
+Config|autoscaling|v2|horizontalpodautoscalers|HorizontalPodAutoscaler|n
+Config|policy|v1|poddisruptionbudgets|PodDisruptionBudget|n
+Config||v1|resourcequotas|ResourceQuota|n
+Config||v1|limitranges|LimitRange|n
+Network||v1|services|Service|n
+Network|networking.k8s.io|v1|ingresses|Ingress|n
+Network|networking.k8s.io|v1|networkpolicies|NetworkPolicy|n
+Network|discovery.k8s.io|v1|endpointslices|EndpointSlice|n
+Network|networking.k8s.io|v1|ingressclasses|IngressClass|c
+Storage||v1|persistentvolumeclaims|PersistentVolumeClaim|n
+Storage||v1|persistentvolumes|PersistentVolume|c
+Storage|storage.k8s.io|v1|storageclasses|StorageClass|c
+Cluster||v1|nodes|Node|c
+Cluster||v1|namespaces|Namespace|c
+Cluster||v1|events|Event|n
+Access||v1|serviceaccounts|ServiceAccount|n
+Access|rbac.authorization.k8s.io|v1|roles|Role|n
+Access|rbac.authorization.k8s.io|v1|rolebindings|RoleBinding|n
+Access|rbac.authorization.k8s.io|v1|clusterroles|ClusterRole|c
+Access|rbac.authorization.k8s.io|v1|clusterrolebindings|ClusterRoleBinding|c"
+    for line in add.trim().lines() {
+        let f = line.split("|")
+        let section = Section.Custom
+        for s in SECTIONS { if s.label() == f[0] { section = s } }
+        out.push(Kind {
+            group: f[1].clone(), version: f[2].clone(), resource: f[3].clone(), kind: f[4].clone()
+            namespaced: f[5] == "n", section
+        })
+    }
+    out
+}
+
+/// API path of a kind's collection, or of one object when `name` is set.
+pub fn Kind.path(k: Kind, ns: str, name: str) -> str {
+    let p = if k.group.is_empty() { "/api/${k.version}" } else { "/apis/${k.group}/${k.version}" }
+    if k.namespaced && !ns.is_empty() { p.push("/namespaces/"); p.push(url_escape(ns)) }
+    p.push("/"); p.push(k.resource)
+    if !name.is_empty() { p.push("/"); p.push(url_escape(name)) }
+    p
+}
+
+/// `resource.version.group`, the form that names a kind to kubectl without ambiguity.
+pub fn Kind.arg(k: Kind) -> str {
+    if k.group.is_empty() { k.resource.clone() } else { "${k.resource}.${k.version}.${k.group}" }
+}
+
+pub fn Kind.can_scale(k: Kind) -> bool {
+    k.group == "apps" && (k.resource == "deployments" || k.resource == "statefulsets" || k.resource == "replicasets")
+}
+
+pub fn Kind.can_restart(k: Kind) -> bool {
+    k.group == "apps" && (k.resource == "deployments" || k.resource == "statefulsets" || k.resource == "daemonsets")
+}
+
+/// Percent-encodes everything outside RFC 3986's unreserved set, so a name can't change the path.
+pub fn url_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex: [u8] = "0123456789ABCDEF"
+    let b: [u8] = s
+    for c in b {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' || c == '_' || c == '~'
+        if plain { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_byte(hex[(c / 16).to_u64()])
+            out.push_byte(hex[(c % 16).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Tables -------------------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Col { name: str, wide: bool }
+
+pub struct Row {
+    uid: str = ""
+    ns: str = ""
+    name: str = ""
+    /// Creation time, in seconds since 1970. 0 when unknown.
+    created: i64 = 0
+    cells: Vec<str> = []
+}
+
+pub struct Page {
+    cols: Vec<Col> = []
+    rows: Vec<Row> = []
+    /// Resource version to watch from.
+    rv: str = ""
+    /// Token of the next page, empty on the last one.
+    next: str = ""
+    remaining: u64 = 0
+}
+
+/// Text of any scalar cell. Null is empty; nested values keep their JSON.
+priv fn read_cell(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Str => p.read_str()?
+        .Null => { p.read_null()?; "" }
+        _ => std.text.from_utf8_slice(p.read_raw()?) ?? ""
+    }
+}
+
+priv fn read_opt_str(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if p.peek_kind()? is .Str { p.read_str()? } else { p.skip_value()?; "" }
+}
+
+priv fn read_meta(mut p: std.json.Pull, mut row: Row, mut rv: str) fails { std.json.Bad } {
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "name") { row.name = p.read_str()? }
+        else if std.json.key_eq(key, "namespace") { row.ns = p.read_str()? }
+        else if std.json.key_eq(key, "uid") { row.uid = p.read_str()? }
+        else if std.json.key_eq(key, "resourceVersion") { rv = p.read_str()? }
+        else if std.json.key_eq(key, "creationTimestamp") { row.created = epoch(read_opt_str(mut p)?) }
+        else { p.skip_value()? }
+    }
+}
+
+priv fn read_row(mut p: std.json.Pull, mut rv: str) -> Row fails { std.json.Bad } {
+    let row = Row {}
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "cells") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { row.cells.push(read_cell(mut p)?) }
+        } else if std.json.key_eq(key, "object") && p.peek_kind()? is .Object {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(k2) {
+                if std.json.key_eq(k2, "metadata") { read_meta(mut p, mut row, mut rv)? } else { p.skip_value()? }
+            }
+        } else { p.skip_value()? }
+    }
+    row
+}
+
+priv fn read_cols(mut p: std.json.Pull) -> Vec<Col> fails { std.json.Bad } {
+    let cols: Vec<Col> = []
+    if p.peek_kind()? is .Null { p.read_null()?; return cols }
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let c = Col { name: "", wide: false }
+        p.enter_object()?
+        while p.next_field_key()? is .Some(key) {
+            if std.json.key_eq(key, "name") { c.name = p.read_str()? }
+            else if std.json.key_eq(key, "priority") { c.wide = p.read_i64()? > 0 }
+            else { p.skip_value()? }
+        }
+        cols.push(move c)
+    }
+    cols
+}
+
+priv fn read_table(mut p: std.json.Pull) -> Page fails { std.json.Bad } {
+    let page = Page {}
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "metadata") {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(k2) {
+                if std.json.key_eq(k2, "resourceVersion") { page.rv = p.read_str()? }
+                else if std.json.key_eq(k2, "continue") { page.next = p.read_str()? }
+                else if std.json.key_eq(k2, "remainingItemCount") { page.remaining = p.read_u64()? }
+                else { p.skip_value()? }
+            }
+        } else if std.json.key_eq(key, "columnDefinitions") {
+            page.cols = read_cols(mut p)?
+        } else if std.json.key_eq(key, "rows") {
+            if p.peek_kind()? is .Null { p.read_null()?; continue }
+            p.enter_array()?
+            let rv = ""
+            while p.next_elem_kind()? is .Some(_) { page.rows.push(read_row(mut p, mut rv)?) }
+            if page.rv.is_empty() { page.rv = move rv }
+        } else { p.skip_value()? }
+    }
+    page
+}
+
+pub fn parse_table(body: [u8]) -> Page fails { std.json.Bad } {
+    let p = std.json.Pull.new(body)
+    read_table(mut p)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verb { Added, Modified, Deleted, Bookmark, Error }
+
+pub struct Change { verb: Verb, page: Page }
+
+/// One line of a watch. An ERROR line (such as an expired resource version) has an empty page.
+pub fn parse_watch(line: [u8]) -> Change fails { std.json.Bad } {
+    let p = std.json.Pull.new(line)
+    let out = Change { verb: .Error, page: Page {} }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "type") {
+            let t = p.read_str()?
+            out.verb = if t == "ADDED" { .Added } else if t == "MODIFIED" { .Modified }
+                else if t == "DELETED" { .Deleted } else if t == "BOOKMARK" { .Bookmark } else { .Error }
+        } else if std.json.key_eq(key, "object") && !(out.verb is .Error) {
+            out.page = read_table(mut p)?
+        } else { p.skip_value()? }
+    }
+    out
+}
+
+// Discovery ----------------------------------------------------------------------------------------
+
+/// Adds the listable kinds of an aggregated discovery document that `kinds` doesn't have yet.
+/// Each group lists its preferred version first, so the first version of a resource wins.
+pub fn merge_discovery(body: [u8], mut kinds: Vec<Kind>) fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes(body)?
+    let .Some(groups) = doc.root().get("items") else { return }
+    let git = groups.elems()
+    while git.next(groups) is .Some(g) {
+        let group = ""
+        if g.get("metadata") is .Some(m) { if m.get("name") is .Some(n) { group = n.as_str() ?? "" } }
+        let .Some(versions) = g.get("versions") else { continue }
+        let vit = versions.elems()
+        while vit.next(versions) is .Some(ver) {
+            let version = node_str(ver, "version")
+            let .Some(resources) = ver.get("resources") else { continue }
+            let rit = resources.elems()
+            while rit.next(resources) is .Some(r) {
+                let resource = node_str(r, "resource")
+                let kind = if r.get("responseKind") is .Some(rk) { node_str(rk, "kind") } else { "" }
+                let listable = false
+                if r.get("verbs") is .Some(verbs) {
+                    let it = verbs.elems()
+                    let list = false
+                    let watch = false
+                    while it.next(verbs) is .Some(x) {
+                        let verb = x.as_str() ?? ""
+                        if verb == "list" { list = true }
+                        if verb == "watch" { watch = true }
+                    }
+                    listable = list && watch
+                }
+                // events.k8s.io repeats the core events.
+                if !listable || group == "events.k8s.io" { continue }
+                let known = false
+                for k in kinds { if k.group == group && k.resource == resource { known = true; break } }
+                if known { continue }
+                let core = !group.contains(".") || group.ends_with(".k8s.io")
+                kinds.push(Kind {
+                    group: group.clone(), version: version.clone(), resource, kind
+                    namespaced: node_str(r, "scope") == "Namespaced"
+                    section: if core { .Cluster } else { .Custom }
+                })
+            }
+        }
+    }
+}
+
+priv fn node_str(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+// Kubeconfig ---------------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Context { name: str, cluster: str, server: str, ns: str }
+
+pub struct Contexts { items: Vec<Context> = [], current: str = "" }
+
+/// Reads `kubectl config view -o json`, which already merges files and redacts credentials.
+pub fn parse_contexts(body: [u8]) -> Contexts fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes(body)?
+    let root = doc.root()
+    let out = Contexts { current: node_str(root, "current-context") }
+    let servers: Map<str, str> = Map.new()
+    if root.get("clusters") is .Some(cs) {
+        let it = cs.elems()
+        while it.next(cs) is .Some(c) {
+            if c.get("cluster") is .Some(inner) { servers.insert(node_str(c, "name"), node_str(inner, "server")) }
+        }
+    }
+    if root.get("contexts") is .Some(cs) {
+        let it = cs.elems()
+        while it.next(cs) is .Some(c) {
+            let .Some(inner) = c.get("context") else { continue }
+            let cluster = node_str(inner, "cluster")
+            let server = servers.get(cluster) ?? ""
+            out.items.push(Context { name: node_str(c, "name"), cluster, server, ns: node_str(inner, "namespace") })
+        }
+    }
+    out
+}
+
+// Time ---------------------------------------------------------------------------------------------
+
+priv fn epoch(s: str) -> i64 {
+    try { std.time.parse_rfc3339(s)?.ns / 1_000_000_000 } catch { std.Malformed { .. } => 0 }
+}
+
+/// Age in kubectl's style: two units while small, one when large.
+pub fn age(created: i64, now: i64) -> str {
+    if created <= 0 { return "" }
+    let s = std.num.max(now - created, 0)
+    let m = s / 60
+    let h = s / 3600
+    let d = s / 86400
+    if s < 120 { "${s}s" }
+    else if m < 10 { if s % 60 == 0 { "${m}m" } else { "${m}m${s % 60}s" } }
+    else if m < 180 { "${m}m" }
+    else if h < 8 { if m % 60 == 0 { "${h}h" } else { "${h}h${m % 60}m" } }
+    else if h < 48 { "${h}h" }
+    else if d < 8 { if h % 24 == 0 { "${d}d" } else { "${d}d${h % 24}h" } }
+    else if d < 730 { "${d}d" }
+    else { "${d / 365}y${d % 365}d" }
+}
+
+// Status -------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Tone { None, Ok, Busy, Bad, Done }
+
+/// What a status word says about health. Unknown words get no color rather than a wrong one.
+pub fn tone_of(status: str) -> Tone {
+    let s = status.trim()
+    if s == "Running" || s == "Active" || s == "Ready" || s == "Bound" || s == "Available" || s == "Healthy"
+        || s == "Synced" || s == "Established" || s == "Normal" { return .Ok }
+    if s == "Completed" || s == "Succeeded" || s == "Complete" || s == "Released" { return .Done }
+    if s.contains("BackOff") || s.contains("Err") || s.contains("Fail") || s.contains("Invalid")
+        || s == "OOMKilled" || s == "Evicted" || s == "Lost" || s == "NotReady" || s.starts_with("NotReady,")
+        || s == "Unknown" || s == "Degraded" { return .Bad }
+    if s == "Pending" || s == "Terminating" || s == "ContainerCreating" || s == "PodInitializing"
+        || s == "Warning" || s == "Progressing" || s.starts_with("Init:") || s.ends_with("SchedulingDisabled") { return .Busy }
+    .None
+}
+
+/// `.Busy` for a ready count below its goal, such as `0/1`.
+pub fn ready_tone(cell: str) -> Tone {
+    let f = cell.split("/")
+    if f.len() != 2 { return .None }
+    let have = std.num.parse_u64(f[0]) ?? 0
+    let want = std.num.parse_u64(f[1]) ?? 0
+    if have < want { .Busy } else { .None }
+}
+
+/// Orders cells the way people read them: `9` before `10`, words by letter.
+pub fn cmp_cell(a: str, b: str) -> Ordering {
+    let x = lead_num(a)
+    let y = lead_num(b)
+    if x is .Some(m) { if y is .Some(n) { if m != n { return m.cmp(n) } } }
+    a.cmp(b)
+}
+
+priv fn lead_num(s: str) -> Option<u64> {
+    let n: u64 = 0
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && i < 18 && b[i] >= '0' && b[i] <= '9' { n = n * 10 + (b[i] - '0').to_u64(); i += 1 }
+    if i == 0 { .None } else { .Some(n) }
+}
+
+// YAML ---------------------------------------------------------------------------------------------
+
+priv fn indent(line: str) -> u64 {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    i
+}
+
+/// Drops `metadata.managedFields`, bookkeeping that hides the object itself.
+pub fn strip_managed(yaml: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(yaml.len())
+    let skipping = false
+    for line in yaml.lines() {
+        if skipping {
+            let n = indent(line)
+            if n > 2 || (n == 2 && line.starts_with("  - ")) { continue }
+            skipping = false
+        }
+        if line == "  managedFields:" { skipping = true; continue }
+        out.push_str(line); out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+pub const MASK: str = "••••••••"
+
+/// Hides the values of a Secret: `data`, `stringData`, and the copy kubectl keeps in an annotation.
+pub fn mask_secret(yaml: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(yaml.len())
+    let in_data = false
+    // While set, drop lines indented deeper than this: the rest of a masked value.
+    let drop_below: Option<u64> = .None
+    for line in yaml.lines() {
+        let n = indent(line)
+        if drop_below is .Some(d) {
+            if n > d || line.trim().is_empty() { continue }
+            drop_below = .None
+        }
+        if n == 0 { in_data = line.starts_with("data:") || line.starts_with("stringData:") }
+        let hide = (in_data && n > 0) || line.contains("last-applied-configuration:")
+        if in_data && n == 0 && !line.trim().ends_with(":") {
+            // Flow style, such as `data: {a: b}`.
+            out.push_str(if line.starts_with("data:") { "data: " } else { "stringData: " })
+            out.push_str(MASK); out.push_byte('\n')
+            continue
+        }
+        if !hide { out.push_str(line); out.push_byte('\n'); continue }
+        let cut = line.find(": ") ?? line.len()
+        let key: view str = line[0..cut]
+        let end = if key.ends_with(":") { key.len() - 1 } else { key.len() }
+        out.push_str(key[0..end])
+        out.push_str(": "); out.push_str(MASK); out.push_byte('\n')
+        drop_below = .Some(n)
+    }
+    out.to_str() ?? ""
+}
