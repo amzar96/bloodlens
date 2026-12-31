@@ -1,0 +1,587 @@
+/// Draws the app. Nothing here changes state.
+namespace bloodlens
+
+const SIDE_W: f32 = 216.0
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+fn canvas() -> ui.Color { rgb(0x101013) }
+fn panel() -> ui.Color { rgb(0x17171b) }
+fn raised() -> ui.Color { rgb(0x1f1f25) }
+fn line() -> ui.Color { rgb(0x2a2a31) }
+fn ink() -> ui.Color { rgb(0xededf0) }
+fn soft() -> ui.Color { rgb(0xb4b4bd) }
+fn muted() -> ui.Color { rgb(0x85858f) }
+fn blood() -> ui.Color { rgb(0xe5484d) }
+/// White at strength `a` as the eye sees it. Blending is linear, so the alpha is squared to match.
+fn tint(a: f32) -> ui.Color { ui.Color.from_rgb(0xffffff, a * a * 1.4) }
+
+fn tone_color(t: Tone) -> ui.Color {
+    match t {
+        .None => soft()
+        .Ok => rgb(0x4cc38a)
+        .Busy => rgb(0xf5b83d)
+        .Bad => rgb(0xff6369)
+        .Done => rgb(0x70a5f8)
+    }
+}
+
+fn font(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, face) }
+fn text_style(mut v: ui.View<Msg>, c: ui.Color, pt: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c), font: font(pt, face) })
+}
+fn box_style(mut v: ui.View<Msg>, bg: ui.Color) -> ui.StyleId { v.style(ui.Style { bg: .Some(bg) }) }
+fn hair(mut v: ui.View<Msg>, key: str) { let st = box_style(mut v, line()); v.rect(key, ui.Box { style: st, h: .Fixed(1.0) }) }
+
+/// `text` cut to `w` points with an ellipsis, so a cell never wraps.
+fn cut(mut v: ui.View<Msg>, text: str, w: f32, f: ui.Font) -> str {
+    // No glyph here is wider than 12 points, so most cells skip the measuring.
+    if text.len().to_f32() * 12.0 <= w { return text.clone() }
+    let full = v.measure_text(text, f)
+    if full <= w { return text.clone() }
+    let keep = (text.len().to_f32() * std.num.max(w - 12.0, 0.0) / full).to_u64()
+    let b: [u8] = text
+    while keep > 0 && keep < b.len() && b[keep] >= 128 && b[keep] < 192 { keep -= 1 }
+    "${text[0..keep]}…"
+}
+
+fn icon(mut v: ui.View<Msg>, key: str, name: str, pt: f32, c: ui.Color) {
+    v.icon(key, name, ui.Size { w: pt + 5.0, h: pt + 5.0 }, ui.IconSpec { pt_size: pt, weight: 1, tint: .Color { color: c } })
+}
+
+fn section_icon(s: Section) -> str {
+    match s {
+        .Workloads => "shippingbox"
+        .Config => "slider.horizontal.3"
+        .Network => "network"
+        .Storage => "externaldrive"
+        .Cluster => "server.rack"
+        .Access => "person.badge.key"
+        .Custom => "puzzlepiece.extension"
+    }
+}
+
+/// A button with text. `strong` fills it with the accent.
+fn pill(mut v: ui.View<Msg>, key: str, label: str, strong: bool, msg: Msg) {
+    let bg = if strong { blood() } else { tint(0.06) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(if strong { rgb(0xf2555a) } else { tint(0.12) }), pressed_bg: .Some(if strong { rgb(0xc93f44) } else { tint(0.18) })
+        color: .Some(ink()), radius: 7.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+    })
+    v.button_box(key, label, .Hug, .Fixed(27.0), st, msg.clone())
+}
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let root = box_style(mut v, canvas())
+    v.stack("root", ui.Box { style: root, h: .Fill }) { mut v =>
+        if s.phase is .Picking { picker(s, mut v) } else { main_view(s, mut v) }
+        if !(s.pal is .Closed) { palette(s, mut v) }
+        if !(s.ask is .None) { ask(s, mut v) }
+        if s.toast_until != 0 { toast(s, mut v) }
+    }
+    keys(s, mut v)
+}
+
+fn keys(s: App, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Escape, none, .Back)
+    v.key(.Char { ch: 'q' }, cmd, .Quit)
+    if s.phase is .Picking {
+        v.key(.Down, none, .PickMove(1)); v.key(.Up, none, .PickMove(-1)); v.key(.Enter, none, .Connect)
+        return
+    }
+    v.key(.Char { ch: 'k' }, cmd, .OpenPal(.All))
+    v.key(.Char { ch: 'n' }, cmd, .OpenPal(.Namespaces))
+    v.key(.Char { ch: 'o' }, cmd, .OpenPal(.Contexts))
+    v.key(.Char { ch: 'f' }, cmd, .FocusFilter)
+    v.key(.Char { ch: 'c' }, cmd, .Copy)
+    if !(s.ask is .None) { v.key(.Enter, none, .Yes); return }
+    if !(s.pal is .Closed) { return }
+    v.key(.Char { ch: '/' }, none, .FocusFilter)
+    v.key(.Down, none, .Move(1)); v.key(.Up, none, .Move(-1))
+    v.key(.Char { ch: 'j' }, none, .Move(1)); v.key(.Char { ch: 'k' }, none, .Move(-1))
+    let page = (s.list_h() / ROW_H).to_i64() - 1
+    v.key(.PageDown, none, .Move(page)); v.key(.PageUp, none, .Move(-page))
+    v.key(.Home, none, .Move(-1_000_000)); v.key(.End, none, .Move(1_000_000))
+    v.key(.Enter, none, .Open)
+    v.key(.Char { ch: 'o' }, none, .Show(.Overview))
+    v.key(.Char { ch: 'y' }, none, .Show(.Yaml))
+    v.key(.Char { ch: 'l' }, none, .Show(.Logs))
+    v.key(.Backspace, cmd, .Ask(.Delete))
+}
+
+// Context picker -----------------------------------------------------------------------------------
+
+fn picker(s: App, mut v: ui.View<Msg>) {
+    v.col("picker", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(520.0), h: .Hug, gap: 14.0 }) { mut v =>
+            let title = text_style(mut v, ink(), 24.0, ui.FACE_SEMIBOLD)
+            let sub = text_style(mut v, muted(), 13.0, ui.FACE_REGULAR)
+            v.text("title", "Choose a cluster", title)
+            v.describe_heading()
+            v.text("sub", "Nothing connects until you pick one. Every connection starts read-only.", sub)
+            if !s.ctx_error.is_empty() { problem(mut v, "err", s.ctx_error) }
+            if s.contexts_ready && s.contexts.len() == 0 && s.ctx_error.is_empty() {
+                v.text("none", "kubectl has no contexts. Add one to your kubeconfig, then reopen the app.", sub)
+            }
+            let list = v.style(ui.Style { bg: .Some(panel()), border: .Some(line()), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(6.0), clip_children: true })
+            let high = std.num.min(s.contexts.len().to_f32() * 46.0 + 12.0, std.num.max(s.h - 220.0, 120.0))
+            if s.contexts.len() > 0 {
+                v.scroll("list", ui.Box { style: list, h: .Fixed(high) }) { mut v =>
+                    let name = text_style(mut v, ink(), 13.5, ui.FACE_MEDIUM)
+                    let where_ = text_style(mut v, muted(), 11.5, ui.FACE_REGULAR)
+                    for i in 0..s.contexts.len() {
+                        let on = i == s.pick
+                        let row = v.style(ui.Style {
+                            bg: .Some(if on { blood().with_alpha(0.20) } else { ui.Color.clear() }), hover_bg: .Some(if on { blood().with_alpha(0.26) } else { tint(0.05) })
+                            radius: 8.0, pad: ui.Insets.xy(12.0, 6.0), animate: true
+                        })
+                        v.col_ix(i, ui.Box { style: row, h: .Fixed(46.0), gap: 2.0, justify: .Center }) { mut v =>
+                            let n = cut(mut v, s.contexts[i].name, 470.0, font(13.5, ui.FACE_MEDIUM))
+                            let u = cut(mut v, s.contexts[i].server, 470.0, font(11.5, ui.FACE_REGULAR))
+                            v.text("n", n, name)
+                            v.text("u", u, where_)
+                        }
+                        v.on_click(.Pick(i))
+                        v.describe_label(s.contexts[i].name)
+                    }
+                }
+            }
+            v.text("help", "Up and Down to move, Enter to connect", sub)
+        }
+    }
+}
+
+fn problem(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ui.Style { bg: .Some(tone_color(.Bad).with_alpha(0.12)), color: .Some(tone_color(.Bad)), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0), font: font(12.5, ui.FACE_REGULAR), fade_enter: true })
+    v.text(key, text, st)
+    v.describe_live_polite()
+}
+
+// Main window --------------------------------------------------------------------------------------
+
+fn main_view(s: App, mut v: ui.View<Msg>) {
+    let total = v.width()
+    let open = v.spring("drawer", if s.open { 1.0 } else { 0.0 }, motion.SETTLE)
+    let full = drawer_w(total)
+    let shown = full * open
+    v.row("main", ui.Box { h: .Fill }) { mut v =>
+        sidebar(s, mut v)
+        let mid = std.num.max(total - SIDE_W - shown, 200.0)
+        let mid_st = v.style(ui.Style { clip_children: true })
+        v.col("mid", ui.Box { style: mid_st, w: .Fixed(mid), h: .Fill }) { mut v =>
+            topbar(s, mut v, mid)
+            hair(mut v, "h1")
+            table(s, mut v, mid)
+            footer(s, mut v)
+        }
+        if open > 0.001 {
+            let clip = v.style(ui.Style { bg: .Some(panel()), clip_children: true })
+            v.row("drawer", ui.Box { style: clip, w: .Fixed(shown), h: .Fill }) { mut v =>
+                let edge = box_style(mut v, line())
+                v.rect("edge", ui.Box { style: edge, w: .Fixed(1.0), h: .Fill })
+                if s.open { drawer(s, mut v, full - 1.0) }
+            }
+        }
+    }
+}
+
+pub fn drawer_w(total: f32) -> f32 { std.num.max(420.0, (total - SIDE_W) * 0.52) }
+
+fn sidebar(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(panel()), clip_children: true })
+    let head = text_style(mut v, muted(), 11.5, ui.FACE_SEMIBOLD)
+    v.col("side", ui.Box { style: st, w: .Fixed(SIDE_W), h: .Fill }) { mut v =>
+        v.spacer("lights", .Fill, .Fixed(TOP_H))
+        v.scroll("kinds", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 16.0 } }) { mut v =>
+            for n in 0..SECTIONS.len() {
+                let any = false
+                for k in s.kinds { if k.section == SECTIONS[n] { any = true; break } }
+                if !any { continue }
+                let hs = v.style(ui.Style { hover_bg: .Some(tint(0.04)), radius: 6.0, pad: ui.Insets.xy(6.0, 0.0) })
+                v.row_at("sec", n, ui.Box { style: hs, h: .Fixed(30.0), gap: 7.0, align: .Center }) { mut v =>
+                    icon(mut v, "i", section_icon(SECTIONS[n]), 11.0, muted())
+                    v.text("t", SECTIONS[n].label(), head)
+                    v.spacer("s", .Fill, .Hug)
+                    icon(mut v, "c", if s.folded[n] { "chevron.right" } else { "chevron.down" }, 8.0, muted())
+                }
+                v.on_click(.Fold(n))
+                v.describe_label(SECTIONS[n].label())
+                if s.folded[n] { continue }
+                for i in 0..s.kinds.len() {
+                    if s.kinds[i].section != SECTIONS[n] { continue }
+                    let on = i == s.kind
+                    let ks = v.style(ui.Style {
+                        bg: .Some(if on { blood().with_alpha(0.22) } else { ui.Color.clear() }), hover_bg: .Some(if on { blood().with_alpha(0.28) } else { tint(0.05) })
+                        color: .Some(if on { ink() } else { soft() }), radius: 6.0, pad: ui.Insets { left: 28.0, right: 6.0 }, animate: true, fade_enter: true
+                        font: font(12.5, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                    })
+                    let label = cut(mut v, plural(s.kinds[i].kind), SIDE_W - 56.0, font(12.5, ui.FACE_MEDIUM))
+                    v.stack_at("kind", i, ui.Box { h: .Fixed(27.0) }) { mut v =>
+                        v.button_box("b", label, .Fill, .Fixed(26.0), ks, .Kind(i))
+                        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `Pod` as `Pods`, `Ingress` as `Ingresses`, `NetworkPolicy` as `NetworkPolicies`.
+pub fn plural(k: str) -> str {
+    if k.ends_with("s") && !k.ends_with("ss") { k.clone() }
+    else if k.ends_with("s") || k.ends_with("x") || k.ends_with("ch") { "${k}es" }
+    else if k.ends_with("ay") || k.ends_with("ey") { "${k}s" }
+    else if k.ends_with("y") { "${k[0..k.len() - 1]}ies" }
+    else { "${k}s" }
+}
+
+fn topbar(s: App, mut v: ui.View<Msg>, w: f32) {
+    let title = text_style(mut v, ink(), 15.0, ui.FACE_SEMIBOLD)
+    let count = text_style(mut v, muted(), 12.5, ui.FACE_TABULAR_MONO)
+    v.row("top", ui.Box { h: .Fixed(TOP_H - 1.0), gap: 9.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        if s.kinds.len() > 0 { v.text("t", plural(s.kinds[s.kind].kind), title); v.describe_heading() }
+        let n = if s.shown.len() == s.rows.len() { "${s.rows.len()}" } else { "${s.shown.len()} of ${s.rows.len()}" }
+        v.text("n", n, count)
+        v.spacer("s", .Fill, .Hug)
+        let field = v.style(ui.Style { bg: .Some(tint(0.05)), border: .Some(line()), border_w: 1.0, radius: 7.0, color: .Some(ink()), pad: ui.Insets.xy(9.0, 0.0), font: font(12.5, ui.FACE_REGULAR) })
+        if w > 420.0 {
+            v.field("filter", "Filter  /", s.filter, ui.FieldSpec { w: .Fixed(std.num.min(w * 0.28, 240.0)), h: .Fixed(27.0), style: field, font: .Some(font(12.5, ui.FACE_REGULAR)) }, { move t => Msg.Filter(move t) })
+        }
+        if s.kinds.len() > 0 && s.kinds[s.kind].namespaced {
+            pill(mut v, "ns", if s.ns.is_empty() { "All namespaces" } else { s.ns.clone() }, false, .OpenPal(.Namespaces))
+        }
+        pill(mut v, "go", "⌘K", false, .OpenPal(.All))
+        v.describe_label("Go to anything")
+    }
+}
+
+/// Each column's width: what it wants while there is room, else the widest ones give way.
+pub fn fit_cols(cols: Vec<Col>, wants: Vec<f32>, w: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in 0..cols.len() { let x = if cols[i].wide || i >= wants.len() { 0.0 } else { wants[i] }; out.push(x); sum += x }
+    // Extra columns, as in `kubectl get -o wide`, show only where they fit whole.
+    for i in 0..cols.len() { if cols[i].wide && i < wants.len() && sum + wants[i] <= w { out[i] = wants[i]; sum += wants[i] } }
+    if sum <= w {
+        if out.len() > 0 { out[0] += std.num.min(w - sum, 160.0) }
+        return out
+    }
+    // Lower a common ceiling until the row fits.
+    let lo: f32 = 0.0
+    let hi: f32 = 420.0
+    for _ in 0..20 {
+        let mid = (lo + hi) / 2.0
+        let total: f32 = 0.0
+        for x in out { total += std.num.min(x, mid) }
+        if total > w { hi = mid } else { lo = mid }
+    }
+    for i in 0..out.len() { out[i] = std.num.min(out[i], lo) }
+    out
+}
+
+fn table(s: App, mut v: ui.View<Msg>, w: f32) {
+    let body = std.num.max(w - 24.0, 100.0)
+    let ns_w: f32 = if s.kinds.len() > 0 && s.kinds[s.kind].namespaced && s.ns.is_empty() { std.num.min(150.0, body * 0.2) } else { 0.0 }
+    let ws = fit_cols(s.cols, s.wants, body - ns_w)
+    let hf = font(11.0, ui.FACE_SEMIBOLD)
+    v.row("head", ui.Box { h: .Fixed(HEAD_H), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let plain = v.style(ui.Style { color: .Some(muted()), font: hf, pad: ui.Insets.xy(6.0, 0.0) })
+        for c in 0..s.cols.len() {
+            if ws[c] <= 0.0 { continue }
+            let on = s.sort == .Some(c)
+            let st = v.style(ui.Style { color: .Some(if on { ink() } else { muted() }), hover_bg: .Some(tint(0.05)), bg: .Some(ui.Color.clear()), radius: 5.0, font: hf, pad: ui.Insets.xy(6.0, 0.0) })
+            let mark = if !on { "" } else if s.desc { " ↓" } else { " ↑" }
+            let label = cut(mut v, "${s.cols[c].name}$mark", ws[c] - 12.0, hf)
+            v.col_ix(c, ui.Box { w: .Fixed(ws[c]), h: .Fixed(22.0) }) { mut v => v.button_box("b", label, .Fill, .Fill, st, .Sort(c)) }
+            if c == 0 && ns_w > 0.0 { v.text_box("ns", "Namespace", .Fixed(ns_w), .Hug, plain) }
+        }
+    }
+    hair(mut v, "h2")
+    if !s.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", s.error) } }
+    if s.shown.len() == 0 && s.error.is_empty() {
+        let st = text_style(mut v, muted(), 13.0, ui.FACE_REGULAR)
+        let why = if s.phase is .Connecting { "Connecting to ${s.ctx}..." } else if s.loading { "Loading..." }
+            else if !s.filter.is_empty() { "Nothing matches \"${s.filter}\"" } else { "Nothing here" }
+        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", why, st) }
+        return
+    }
+    let h = s.list_h()
+    let first = std.num.min((s.y / ROW_H).to_u64(), s.shown.len())
+    let end = std.num.min(first + (h / ROW_H).to_u64() + 2, s.shown.len())
+    let clip = v.style(ui.Style { clip_children: true })
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - s.y, sticky: .None, count: s.shown.len() }
+    let f = font(12.5, ui.FACE_REGULAR)
+    v.list("rows", ui.Box { style: clip, h: .Fill }, at) { mut v =>
+        let main = v.style(ui.Style { color: .Some(ink()), font: font(12.5, ui.FACE_MEDIUM), pad: ui.Insets.xy(6.0, 0.0) })
+        let rest = v.style(ui.Style { color: .Some(soft()), font: f, pad: ui.Insets.xy(6.0, 0.0) })
+        for i in first..end {
+            let r = s.shown[i]
+            let on = !s.sel.is_empty() && s.rows[r].uid == s.sel
+            let hot = s.rows[r].touched != 0 && s.mono < s.rows[r].touched + FLASH_NS
+            let bg = if on { blood().with_alpha(0.20) } else if hot { tone_color(.Busy).with_alpha(0.16) } else { ui.Color.clear() }
+            let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { blood().with_alpha(0.26) } else { tint(0.04) }), pad: ui.Insets.xy(12.0, 0.0), animate: true })
+            // Keyed by row, so a highlight stays with its object when the order changes.
+            v.row_ix(r, ui.Box { style: st, h: .Fixed(ROW_H), align: .Center }) { mut v =>
+                for c in 0..s.cols.len() {
+                    if ws[c] <= 0.0 { continue }
+                    let raw = cell(s.rows[r], c)
+                    if s.cols[c].name == "Age" && s.rows[r].created > 0 { raw = age(s.rows[r].created, s.wall) }
+                    let text = cut(mut v, raw, ws[c] - 12.0, if c == 0 { font(12.5, ui.FACE_MEDIUM) } else { f })
+                    let tone = if s.cols[c].name == "Ready" { ready_tone(raw) } else if c == 0 { Tone.None } else { tone_of(raw) }
+                    let cs = if c == 0 { main } else if tone is .None { rest } else { v.style(ui.Style { color: .Some(tone_color(tone)), font: f, pad: ui.Insets.xy(6.0, 0.0) }) }
+                    v.col_ix(c, ui.Box { w: .Fixed(ws[c]) }) { mut v => v.text("c", text, cs) }
+                    if c == 0 && ns_w > 0.0 {
+                        let ns = cut(mut v, s.rows[r].ns, ns_w - 12.0, f)
+                        v.col("ns", ui.Box { w: .Fixed(ns_w) }) { mut v => v.text("c", ns, rest) }
+                    }
+                }
+            }
+            v.on_click(.Row(r))
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            v.describe_label(s.rows[r].name)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass } }
+}
+
+fn footer(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(panel()), pad: ui.Insets.xy(14.0, 0.0) })
+    let small = text_style(mut v, muted(), 11.5, ui.FACE_REGULAR)
+    hair(mut v, "h3")
+    v.row("foot", ui.Box { style: st, h: .Fixed(FOOT_H - 2.0), gap: 8.0, align: .Center }) { mut v =>
+        let dot = v.style(ui.Style { bg: .Some(tone_color(if s.phase is .Connected { .Ok } else { .Busy })), radius: 3.0, animate: true })
+        v.rect("dot", ui.Box { style: dot, w: .Fixed(6.0), h: .Fixed(6.0) })
+        v.text("ctx", s.ctx, small)
+        if s.loading && s.left > 0 { v.text("more", "${s.left} more to load", small) }
+        v.spacer("s", .Fill, .Hug)
+        let c = if s.unlocked { tone_color(.Busy) } else { muted() }
+        let lock = v.style(ui.Style { color: .Some(c), bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(0.06)), radius: 5.0, pad: ui.Insets.xy(7.0, 0.0), font: font(11.5, ui.FACE_MEDIUM), animate: true })
+        icon(mut v, "li", if s.unlocked { "lock.open.fill" } else { "lock.fill" }, 9.5, c)
+        v.button_box("lock", if s.unlocked { "Changes unlocked" } else { "Read-only" }, .Hug, .Fixed(20.0), lock, if s.unlocked { Msg.Lock } else { Msg.Ask(.Unlock) })
+    }
+}
+
+// Drawer -------------------------------------------------------------------------------------------
+
+fn drawer(s: App, mut v: ui.View<Msg>, w: f32) {
+    let .Some(i) = s.selected() else { return }
+    let k = s.kinds[s.kind].clone()
+    v.col("d", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        v.row("t", ui.Box { h: .Fixed(TOP_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            let title = text_style(mut v, ink(), 14.5, ui.FACE_SEMIBOLD)
+            let sub = text_style(mut v, muted(), 11.5, ui.FACE_REGULAR)
+            v.col("n", ui.Box { gap: 1.0 }) { mut v =>
+                let name = cut(mut v, s.rows[i].name, w - 80.0, font(14.5, ui.FACE_SEMIBOLD))
+                v.text("a", name, title)
+                v.text("b", if s.rows[i].ns.is_empty() { k.kind.clone() } else { "${k.kind} in ${s.rows[i].ns}" }, sub)
+            }
+            pill(mut v, "x", "Esc", false, .Back)
+            v.describe_label("Close details")
+        }
+        v.row("tabs", ui.Box { h: .Fixed(43.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            tab(s, mut v, "o", "Overview", .Overview)
+            tab(s, mut v, "y", "YAML", .Yaml)
+            if s.has_logs() { tab(s, mut v, "l", "Logs", .Logs) }
+            v.spacer("s", .Fill, .Hug)
+            if s.tab is .Yaml && k.resource == "secrets" { pill(mut v, "r", if s.reveal { "Hide values" } else { "Show values" }, false, .Reveal) }
+            if k.can_scale() { pill(mut v, "sc", "Scale", false, .Ask(.Scale)) }
+            if k.can_restart() { pill(mut v, "re", "Restart", false, .Ask(.Restart)) }
+            pill(mut v, "de", "Delete", false, .Ask(.Delete))
+        }
+        hair(mut v, "h")
+        if s.tab is .Overview { overview(s, mut v, i, w) } else { text_pane(s, mut v, w) }
+    }
+}
+
+fn tab(s: App, mut v: ui.View<Msg>, key: str, label: str, t: Tab) {
+    let on = s.tab == t
+    let st = v.style(ui.Style {
+        bg: .Some(if on { tint(0.10) } else { ui.Color.clear() }), hover_bg: .Some(tint(if on { 0.12 } else { 0.05 })), color: .Some(if on { ink() } else { muted() })
+        radius: 7.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), animate: true
+    })
+    v.button_box(key, label, .Hug, .Fixed(27.0), st, .Show(t))
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+fn overview(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    v.scroll("over", ui.Box { h: .Fill, gap: 5.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        let name = text_style(mut v, muted(), 12.5, ui.FACE_REGULAR)
+        let value = text_style(mut v, ink(), 12.5, ui.FACE_REGULAR)
+        for c in 0..s.cols.len() {
+            let text = if s.cols[c].name == "Age" && s.rows[i].created > 0 { age(s.rows[i].created, s.wall) } else { cell(s.rows[i], c) }
+            if text.is_empty() || text == "<none>" { continue }
+            v.row_ix(c, ui.Box { gap: 12.0 }) { mut v =>
+                v.text_box("k", s.cols[c].name, .Fixed(130.0), .Hug, name)
+                v.text_box("v", text, .Fixed(w - 176.0), .Hug, value)
+            }
+        }
+        let head = v.style(ui.Style { color: .Some(ink()), font: font(13.0, ui.FACE_SEMIBOLD), pad: ui.Insets { top: 14.0, bottom: 4.0 } })
+        v.text("eh", "Events", head)
+        if s.events.len() == 0 { v.text("none", "No recent events", name) }
+        for e in 0..s.events.len() {
+            let f = s.events[e].split("\t")
+            let bad = f.len() > 1 && f[1] == "Warning"
+            let card = v.style(ui.Style { bg: .Some(raised()), radius: 8.0, pad: ui.Insets.xy(11.0, 8.0), fade_enter: true })
+            v.col_at("ev", e, ui.Box { style: card, gap: 2.0 }) { mut v =>
+                let top = text_style(mut v, if bad { tone_color(.Bad) } else { soft() }, 12.0, ui.FACE_MEDIUM)
+                v.text("r", if f.len() > 2 { "${f[2]}  ${f[0]}" } else { s.events[e].clone() }, top)
+                if f.len() > 3 { v.text("m", f[3], name) }
+            }
+        }
+    }
+}
+
+fn text_pane(s: App, mut v: ui.View<Msg>, w: f32) {
+    let logs = s.tab is .Logs
+    if logs && s.containers.len() > 1 {
+        v.row("cs", ui.Box { h: .Hug, gap: 5.0, pad: ui.Insets { left: 16.0, top: 8.0 } }) { mut v =>
+            for i in 0..s.containers.len() { v.col_ix(i, ui.Box { w: .Hug }) { mut v => pill(mut v, "c", s.containers[i], i == s.container, .Container(i)) } }
+        }
+    }
+    if !s.text_error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", s.text_error) }; return }
+    if s.text.lines.len() == 0 {
+        let st = v.style(ui.Style { color: .Some(muted()), font: font(12.5, ui.FACE_REGULAR), pad: ui.Insets.all(16.0) })
+        v.text("wait", if s.text_loading { "Loading..." } else if logs { "No log lines yet" } else { "" }, st)
+        return
+    }
+    let n = s.text.lines.len()
+    let first = std.num.min((s.text.y / LINE_H).to_u64(), n)
+    let end = std.num.min(first + (s.text_h() / LINE_H).to_u64() + 2, n)
+    let clip = v.style(ui.Style { clip_children: true })
+    let mono = font(11.5, ui.FACE_MONO)
+    let fits = ((w - 32.0) / std.num.max(v.measure_text("mmmmmmmmmm", mono) / 10.0, 1.0)).to_u64()
+    let from = (s.text.x / 7.0).to_u64()
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * LINE_H - s.text.y, sticky: .None, count: n }
+    v.list("text", ui.Box { style: clip, h: .Fill }, at) { mut v =>
+        let plain = text_style(mut v, soft(), 11.5, ui.FACE_MONO)
+        let key = text_style(mut v, tone_color(.Done), 11.5, ui.FACE_MONO)
+        let bad = text_style(mut v, tone_color(.Bad), 11.5, ui.FACE_MONO)
+        for i in first..end {
+            let t = window_of(s.text.lines[i], from, fits)
+            v.row_ix(i, ui.Box { h: .Fixed(LINE_H), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                let colon = if logs || from > 0 { 0 } else { yaml_key(t) }
+                if colon > 0 { v.text("k", t[0..colon], key); v.text("v", t[colon..t.len()], plain) }
+                else { v.text("v", t, if logs && looks_bad(t) { bad } else { plain }) }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dx, dy, .. } => .Send(.TextWheel(dx, dy)), _ => .Pass } }
+}
+
+/// `count` characters of `line`, starting at character `from`.
+pub fn window_of(line: str, from: u64, count: u64) -> str {
+    let b: [u8] = line
+    let start = b.len()
+    let end = b.len()
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] >= 128 && b[i] < 192 { continue }
+        if n == from { start = i }
+        if n == from + count { end = i; break }
+        n += 1
+    }
+    line[start..end].clone()
+}
+
+/// Where the key of a YAML line ends, or 0.
+pub fn yaml_key(l: str) -> u64 {
+    let b: [u8] = l
+    for i in 0..b.len() {
+        if b[i] == ':' && (i + 1 == b.len() || b[i + 1] == ' ') { return i }
+        if b[i] == '"' || b[i] == '{' || b[i] == '#' { return 0 }
+    }
+    0
+}
+
+fn looks_bad(l: str) -> bool { l.contains("ERROR") || l.contains("level=error") || l.contains("FATAL") || l.contains("panic:") || l.contains("\"error\"") }
+
+// Overlays -----------------------------------------------------------------------------------------
+
+fn scrim(mut v: ui.View<Msg>, key: str, top: f32, body: |mut ui.View<Msg>| -> ()) {
+    let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)), fade_enter: true, fade_exit: true })
+    let card = v.style(ui.Style {
+        overlay: true, bg: .Some(raised()), border: .Some(tint(0.10)), border_w: 1.0, radius: 14.0, clip_children: true, fade_enter: true, fade_exit: true
+        enter_dy: -10.0, shadow_blur: 40.0, shadow_dy: 14.0, shadow_alpha: 0.5, transition: .Curve(motion.SWIFT.enter)
+    })
+    v.stack(key, ui.Box { h: .Fill }) { mut v =>
+        v.rect("back", ui.Box { style: back, h: .Fill })
+        v.on_click(.Back)
+        v.col("at", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.spacer("s", .Fill, .Fixed(top))
+            v.col("card", ui.Box { style: card, w: .Fixed(560.0) }) { mut v => body(mut v) }
+        }
+    }
+}
+
+fn palette(s: App, mut v: ui.View<Msg>) {
+    scrim(mut v, "pal", std.num.max(s.h * 0.14, 40.0)) { mut v =>
+        let hint = match s.pal { .Namespaces => "Go to a namespace", .Contexts => "Switch cluster", _ => "Go to a kind, namespace or action" }
+        let field = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()), color: .Some(ink()), pad: ui.Insets.xy(18.0, 0.0), font: font(16.0, ui.FACE_REGULAR) })
+        v.field("query", hint, s.query, ui.FieldSpec { h: .Fixed(52.0), style: field, font: .Some(font(16.0, ui.FACE_REGULAR)) }, { move t => Msg.Query(move t) })
+        v.on_key(.Down, ui.Mods {}, .PalMove(1))
+        v.on_key(.Up, ui.Mods {}, .PalMove(-1))
+        v.on_key(.Enter, ui.Mods {}, .PalEnter)
+        hair(mut v, "h")
+        let show: u64 = 9
+        let first = if s.pal_sel >= show { s.pal_sel + 1 - show } else { 0 }
+        let end = std.num.min(first + show, s.hits.len())
+        v.col("hits", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+            let dim = text_style(mut v, muted(), 12.0, ui.FACE_REGULAR)
+            let name = text_style(mut v, ink(), 13.5, ui.FACE_REGULAR)
+            if s.hits.len() == 0 { v.row("none", ui.Box { h: .Fixed(34.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text("t", "Nothing matches", dim) } }
+            for i in first..end {
+                let on = i == s.pal_sel
+                let st = v.style(ui.Style { bg: .Some(if on { blood().with_alpha(0.28) } else { ui.Color.clear() }), hover_bg: .Some(if on { blood().with_alpha(0.34) } else { tint(0.05) }), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+                v.row_ix(i - first, ui.Box { style: st, h: .Fixed(34.0), align: .Center, gap: 10.0 }) { mut v =>
+                    let label = cut(mut v, s.hits[i].label, 340.0, font(13.5, ui.FACE_REGULAR))
+                    let side = cut(mut v, s.hits[i].hint, 150.0, font(12.0, ui.FACE_REGULAR))
+                    v.text("l", label, name)
+                    v.spacer("s", .Fill, .Hug)
+                    v.text("h", side, dim)
+                }
+                v.on_click(.PalRun(i))
+                v.describe_label(s.hits[i].label)
+            }
+        }
+    }
+}
+
+fn ask(s: App, mut v: ui.View<Msg>) {
+    let name = if s.selected() is .Some(i) { "${s.kinds[s.kind].kind} ${s.rows[i].name}" } else { "" }
+    let (title, body, yes) = match s.ask {
+        .Unlock => ("Allow changes?", "This lets the app delete, scale and restart objects in this cluster until you lock it, switch cluster or quit. Your own cluster permissions still apply.", "Unlock")
+        .Delete => ("Delete $name?", "Kubernetes removes it and everything it owns. This can't be undone.", "Delete")
+        .Restart => ("Restart $name?", "Its pods are replaced step by step, following its update strategy.", "Restart")
+        _ => ("Scale $name", "Set how many pods should run.", "Scale to ${s.replicas}")
+    }
+    scrim(mut v, "ask", std.num.max(s.h * 0.24, 40.0)) { mut v =>
+        v.col("c", ui.Box { gap: 11.0, pad: ui.Insets.all(20.0) }) { mut v =>
+            v.text("t", title, text_style(mut v, ink(), 16.0, ui.FACE_SEMIBOLD))
+            v.describe_heading()
+            v.text("b", body, text_style(mut v, soft(), 13.0, ui.FACE_REGULAR))
+            v.text("w", "Cluster: ${s.ctx}", text_style(mut v, tone_color(.Busy), 12.5, ui.FACE_MEDIUM))
+            v.row("r", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if s.ask is .Scale {
+                    pill(mut v, "less", "−", false, .Replicas(-1)); v.describe_label("One pod fewer")
+                    v.text("n", "${s.replicas}", text_style(mut v, ink(), 15.0, ui.FACE_TABULAR_MONO))
+                    pill(mut v, "more", "+", false, .Replicas(1)); v.describe_label("One pod more")
+                }
+                v.spacer("s", .Fill, .Hug)
+                pill(mut v, "no", "Cancel", false, .Back)
+                pill(mut v, "yes", yes, true, .Yes)
+            }
+        }
+    }
+}
+
+fn toast(s: App, mut v: ui.View<Msg>) {
+    v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 44.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(if s.toast_bad { rgb(0x4a1d20) } else { raised() }), border: .Some(tint(0.10)), border_w: 1.0, color: .Some(ink()), radius: 10.0, pad: ui.Insets.xy(15.0, 9.0)
+            font: font(12.5, ui.FACE_MEDIUM), fade_enter: true, fade_exit: true, enter_dy: 12.0, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.4
+        })
+        v.text("t", s.toast, st)
+        v.describe_live_polite()
+    }
+}

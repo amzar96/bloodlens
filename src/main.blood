@@ -1,0 +1,68 @@
+/// Bloodlens. `bloodlens [context]` connects at once when a context is named.
+namespace bloodlens
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, ui.WindowHost } {
+        std.sys.Process.ignore_sigpipe()
+        try { run()?; 0 } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bloodlens: ${kind.message()}"); 1 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodlens: system error $code"); 1 }
+        }
+    }
+}
+
+priv enum Wake { App(Msg), Arrived }
+
+priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost } fails { std.sys.IoError, std.os.Errno } {
+    let engine = Engine.start()?
+    let args = std.os.args()
+    let s = App { mono: std.sys.Clock.now(), wall: wall_s() }
+    engine.send(.LoadContexts)
+    if args.len() > 0 { s.update(.GoContext(args[0].clone())) }
+    let r = ui.app.Runner.open<ui.app.Main, Wake>()
+    r.set_quit_policy(.LastWindowClosed)
+    let ready = engine.ready_fd
+    let inbox: Vec<Ev> = []
+    let running = true
+    while running {
+        flush(engine, mut s, r.window_handle(ui.app.MAIN))
+        running = r.next(mut s,
+            { s, mut sh =>
+                sh.window_with(ui.app.MAIN, if s.ctx.is_empty() { "Bloodlens" } else { "Bloodlens: ${s.ctx}" }, ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 800.0 }, min: .Some(ui.Size { w: 860.0, h: 480.0 }), toolbar: .Unified { sidebar_w: 216.0 } }
+                })
+                sh.on_change({ i => Wake.App(.Sized(i.w, i.h)) })
+                sh.fd(ready, .Arrived)
+                sh.every("second", std.time.seconds(1), .App(.Tick))
+            },
+            { _id, s, mut v => v.scope("app", { move m => Wake.App(move m) }) { mut v => draw(s, mut v) } },
+            { mut s, move w, mut c =>
+                s.mono = std.sys.Clock.now()
+                s.wall = wall_s()
+                match move w {
+                    .Arrived => { engine.take(mut inbox); for ev in mut inbox { s.apply(std.mem.replace(mut ev, .Ended { id: 0 })) }; inbox.clear() }
+                    .App(.Quit) => c.quit()
+                    .App(m) => s.update(move m)
+                }
+                let app = ui.key("app")
+                match s.focus {
+                    .Keep => ()
+                    .Clear => c.focus(ui.NO_KEY)
+                    .Filter => c.focus(app.child("root").child("main").child("mid").child("top").child("filter"))
+                    .Palette => c.focus(app.child("root").child("pal").child("at").child("card").child("query"))
+                }
+                s.focus = .Keep
+            })
+    }
+    r.close()
+    engine.stop()
+}
+
+priv fn wall_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Carries out what the last update asked for.
+priv fn flush(e: Engine, mut s: App, window: u64) needs { ui.WindowHost } {
+    for c in mut s.out { e.send(std.mem.replace(mut c, .Quit)) }
+    s.out.clear()
+    if !s.clip.is_empty() { let _ = ui.WindowHost.clipboard_write(window, s.clip); s.clip = "" }
+}

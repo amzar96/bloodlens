@@ -413,13 +413,14 @@ priv fn open(mut st: Core, mut poller: std.sys.Poller, move s: Stream, out: Out)
 
 /// The path of a stream's next request.
 priv fn target(s: Stream) -> str {
+    let sep = if s.path.contains("?") { "&" } else { "?" }
     match s.what {
         .List => {
-            let p = "${s.path}?includeObject=Metadata&limit=$PAGE_ROWS"
+            let p = "${s.path}${sep}includeObject=Metadata&limit=$PAGE_ROWS"
             if !s.next.is_empty() { p.push("&continue="); p.push(url_escape(s.next)) }
             p
         }
-        .Watching => "${s.path}?includeObject=Metadata&watch=1&allowWatchBookmarks=true&resourceVersion=${url_escape(s.rv)}"
+        .Watching => "${s.path}${sep}includeObject=Metadata&watch=1&allowWatchBookmarks=true&resourceVersion=${url_escape(s.rv)}"
         _ => s.path.clone()
     }
 }

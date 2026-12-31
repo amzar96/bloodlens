@@ -121,6 +121,7 @@ pub fn url_escape(s: str) -> str {
 @derive(Eq, Show)
 pub struct Col { name: str, wide: bool }
 
+@derive(std.Default)
 pub struct Row {
     uid: str = ""
     ns: str = ""
