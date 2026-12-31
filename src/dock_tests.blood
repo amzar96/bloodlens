@@ -1,0 +1,64 @@
+namespace bloodlens
+
+const PODS: str = r#"{"items":[{"metadata":{"name":"w-1"},"spec":{"containers":[{"name":"app"},{"name":"side"}],"initContainers":[{"name":"init"}]}},{"metadata":{"name":"w-2"},"spec":{"containers":[{"name":"app"}]}}]}"#
+
+/// The latest request, as its id and path.
+fn asked(s: App) -> (u64, str) {
+    let at: (u64, str) = (0, "")
+    for c in s.out { match c { .Get { id, path, .. } => at = (id, path.clone()), .Follow { id, path } => at = (id, path.clone()), _ => () } }
+    at
+}
+
+test "a selector is written the way the API reads it" {
+    let body = r#"{"spec":{"selector":{"matchLabels":{"app":"web"},"matchExpressions":[{"key":"tier","operator":"In","values":["a","b"]},{"key":"old","operator":"DoesNotExist"}]}}}"#
+    assert parse_selector(body) == "app=web,tier in (a,b),!old"
+    assert parse_selector(r#"{"spec":{"selector":{"app":"web"}}}"#) == "app=web"
+    // No selector must never mean every pod.
+    assert parse_selector(r#"{"spec":{}}"#).is_empty()
+}
+
+test "a workload's log joins its pods in order of time" {
+    let s = ready()
+    let k = s.kinds[1].clone()
+    s.open_logs(k, "shop", "web", "")
+    s.dock_doc(asked(s).0, r#"{"spec":{"selector":{"matchLabels":{"app":"web"}}}}"#)
+    assert asked(s).1.contains("labelSelector=app%3Dweb")
+    s.dock_doc(asked(s).0, PODS)
+    // The main container of each pod.
+    assert s.docks[0].feeds.len() == 2 && s.docks[0].only == "app"
+    let (a, b) = (s.docks[0].feeds[0].id, s.docks[0].feeds[1].id)
+    s.dock_lines(a, ["2027-01-01T03:00:01.000000000Z one", "2027-01-01T03:00:03.000000000Z three"])
+    s.dock_lines(b, ["2027-01-01T03:00:02.000000000Z two"])
+    assert s.docks[0].text.lines == ["w-1  one", "w-2  two", "w-1  three"]
+    s.update(.Dock(.Find("TWO")))
+    assert s.docks[0].text.lines == ["w-2  two"]
+    s.update(.Dock(.Find(""))); s.update(.Dock(.Stamps))
+    assert s.docks[0].text.lines[0].starts_with("2027-01-01T03:00:01")
+    s.out.clear()
+    s.update(.Dock(.Only("side")))
+    assert s.docks[0].feeds.len() == 1 && asked(s).1.contains("container=side")
+    s.update(.Dock(.Close(0)))
+    assert s.docks.len() == 0
+}
+
+test "a new object is written by kubectl first and created only on save" {
+    let s = ready()
+    s.unlocked = true
+    s.update(.Ask(.Create(0)))
+    let id = s.docks[0].busy
+    let last = s.out[s.out.len() - 1].clone()
+    if last is .Run { args, .. } { assert args.contains("--dry-run=client") } else { assert false }
+    assert s.dock_ran(id, true, "kind: Deployment\n")
+    s.update(.Dock(.Save))
+    assert s.dock_ran(s.docks[0].busy, false, "denied")
+    // A refused save keeps the text.
+    assert s.docks[0].error == "denied" && s.docks[0].ed.text().contains("Deployment")
+    s.update(.Dock(.Save))
+    assert s.dock_ran(s.docks[0].busy, true, "created") && s.docks.len() == 0
+}
+
+test "templates keep a container's own command last" {
+    let a = create_args(7, "shop")
+    assert a[a.len() - 3] == "--" && a[a.len() - 1] == "hello" && a.contains("--schedule=0 * * * *") && a.contains("--namespace=shop")
+    assert !create_args(12, "shop").contains("--namespace=shop")
+}

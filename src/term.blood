@@ -1,19 +1,19 @@
-/// The embedded terminal, for a shell in a pod and for `kubectl edit`.
+/// The embedded terminals.
 namespace bloodlens
 
 const TERM_PT: f32 = 12.0
 
-/// A running terminal program. The screen it draws is `App.pane`.
-pub linear struct Session { tty: ui.terminal.LocalSession, fd: i32 }
+/// A running terminal program. The screen it draws is in the tab with the same id.
+pub linear struct Session { id: u64, tty: ui.terminal.LocalSession, fd: i32 }
 
-pub fn Session.start(args: [str], size: vt.GridSize, env: [str]) -> Session
+pub fn Session.start(id: u64, args: [str], size: vt.GridSize, env: [str]) -> Session
     needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError }
 {
     let path: Vec<(str, str)> = []
     for kv in env { if kv.starts_with("PATH=") { path.push(("PATH", kv[5..kv.len()].clone())) } }
     let tty = ui.terminal.LocalSession.spawn_with_env("/usr/bin/env", args, std.sys.Env.var("HOME") ?? "/", size, path)?
     let fd = tty.wait_handle().as_raw_fd() ?? -1
-    Session { tty: move tty, fd }
+    Session { id, tty: move tty, fd }
 }
 
 pub fn Session.stop(move t: Session) needs { pty.PtySys, std.os.Libc } {

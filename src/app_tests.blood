@@ -150,9 +150,9 @@ test "nothing is changed while locked, and a new cluster locks again" {
 test "locking closes an open shell" {
     let s = ready()
     s.update(.Move(0)); s.update(.Ask(.Shell)); s.update(.Yes)
-    assert s.pane is .Some(_) && s.term_start.len() > 0 && s.term_start[1] == "--context=test"
+    assert s.docks.len() == 1 && s.docks[0].start[1] == "--context=test" && s.docks[0].pane is .Some(_)
     s.update(.Lock)
-    assert s.pane is .None && s.term_stop && !s.open
+    assert s.docks.len() == 0 && !s.unlocked
 }
 
 test "a secret is masked until asked for, and forgotten when closed" {

@@ -81,6 +81,8 @@ fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(.Escape, none, .Back)
     v.key(.Char { ch: 'q' }, cmd, .Quit)
     v.key(.Char { ch: '[' }, cmd, .Home)
+    // Closes the tab in front, or the window when there is none.
+    v.key(.Char { ch: 'w' }, cmd, if s.docks.len() > 0 && !s.at_home() { Msg.Dock(.Close(s.dock)) } else { Msg.Quit })
     v.key(.Char { ch: 'f' }, cmd, .FocusFilter)
     if s.at_home() {
         v.key(.Char { ch: '/' }, none, .FocusFilter)
@@ -92,6 +94,11 @@ fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'n' }, cmd, .OpenPal(.Namespaces))
     v.key(.Char { ch: 'o' }, cmd, .OpenPal(.Contexts))
     v.key(.Char { ch: 'c' }, cmd, .Copy)
+    v.key(.Char { ch: 't' }, cmd, .Ask(.Terminal))
+    v.key(.Char { ch: 'j' }, cmd, .Dock(.Fold))
+    if s.docks.len() > 0 {
+        if s.docks[s.dock].kind is .Edit { v.key(.Char { ch: 's' }, cmd, .Dock(.Save)) }
+    }
     if !(s.ask is .None) || !(s.pal is .Closed) { return }
     v.key(.Char { ch: '/' }, none, .FocusFilter)
     v.key(.Down, none, .Move(1)); v.key(.Up, none, .Move(-1))
@@ -102,7 +109,10 @@ fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(.Enter, none, .Open)
     v.key(.Char { ch: 'o' }, none, .Show(.Overview))
     v.key(.Char { ch: 'y' }, none, .Show(.Yaml))
-    v.key(.Char { ch: 'l' }, none, .Show(.Logs))
+    v.key(.Char { ch: 'l' }, none, .Logs)
+    v.key(.Space, none, .MarkMove(1))
+    v.key(.Down, ui.Mods { shift: true }, .MarkMove(1)); v.key(.Up, ui.Mods { shift: true }, .MarkMove(-1))
+    v.key(.Char { ch: 'a' }, cmd, .MarkAll)
     v.key(.Char { ch: 's' }, none, .Ask(.Shell))
     v.key(.Char { ch: 'e' }, none, .Ask(.Edit))
     v.key(.Backspace, cmd, .Ask(.Delete))
@@ -349,6 +359,9 @@ fn main_view(s: App, mut v: ui.View<Msg>) {
     v.row("main", ui.Box { h: .Fill }) { mut v =>
         rail(s, mut v)
         sidebar(s, mut v)
+        let dock_h = s.dock_h()
+        v.col("right", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("up", ui.Box { h: .Fill }) { mut v =>
         let mid = std.num.max(total - LEFT_W - shown, 200.0)
         let mid_st = v.style(ui.Style { clip_children: true })
         v.col("mid", ui.Box { style: mid_st, w: .Fixed(mid), h: .Fill }) { mut v =>
@@ -364,6 +377,9 @@ fn main_view(s: App, mut v: ui.View<Msg>) {
                 v.rect("edge", ui.Box { style: edge, w: .Fixed(1.0), h: .Fill })
                 if s.open { drawer(s, mut v, full - 1.0) }
             }
+        }
+        }
+        if s.docks.len() > 0 { dock(s, mut v, total - LEFT_W, dock_h) }
         }
     }
 }
@@ -439,6 +455,8 @@ fn topbar(s: App, mut v: ui.View<Msg>, w: f32) {
         if s.over || s.kinds[s.kind].namespaced {
             chip(mut v, "ns", "square.3.layers.3d", if s.ns.is_empty() { "All namespaces" } else { cut(mut v, s.ns, 160.0, font(12.5, ui.FACE_MEDIUM)) }, false, .OpenPal(.Namespaces))
         }
+        if s.marks.len() > 0 { chip(mut v, "do", "checkmark.square", "${s.marks.len()} marked", true, .OpenPal(.Actions)) }
+        tool(mut v, "term", "terminal", "Terminal  ⌘T", soft(), .Ask(.Terminal))
         tool(mut v, "go", "command", "Go to anything  ⌘K", soft(), .OpenPal(.All))
     }
 }
@@ -466,11 +484,12 @@ pub fn fit_cols(cols: Vec<Col>, wants: Vec<f32>, w: f32) -> Vec<f32> {
 }
 
 fn table(s: App, mut v: ui.View<Msg>, w: f32) {
-    let body = std.num.max(w - 24.0, 100.0)
+    let body = std.num.max(w - 24.0 - CHECK_W, 100.0)
     let ns_w: f32 = if s.kinds.len() > 0 && s.kinds[s.kind].namespaced && s.ns.is_empty() { std.num.min(150.0, body * 0.2) } else { 0.0 }
     let ws = fit_cols(s.cols, s.wants, body - ns_w)
     let hf = font(11.0, ui.FACE_SEMIBOLD)
     v.row("head", ui.Box { h: .Fixed(HEAD_H), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        check(mut v, s.marks.len() > 0 && s.marks.len() >= s.shown.len(), s.marks.len() > 0, "Mark all rows", .MarkAll)
         let plain = v.style(ui.Style { color: .Some(muted()), font: hf, pad: ui.Insets.xy(6.0, 0.0) })
         for c in 0..s.cols.len() {
             if ws[c] <= 0.0 { continue }
@@ -510,6 +529,7 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
             // Keyed by place, not by object: `animate` also slides whatever moves, and a new order
             // would send every row flying.
             v.row_ix(i, ui.Box { style: st, h: .Fixed(ROW_H), align: .Center }) { mut v =>
+                check(mut v, s.marks.len() > 0 && s.marked(s.rows[r].uid), false, "Mark ${s.rows[r].name}", .Mark(r))
                 for c in 0..s.cols.len() {
                     if ws[c] <= 0.0 { continue }
                     let raw = cell(s.rows[r], c)
@@ -531,6 +551,17 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
         }
     }
     v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass } }
+}
+
+const CHECK_W: f32 = 24.0
+/// A tick box. `some` shows a dash, for a list with only part of it ticked.
+fn check(mut v: ui.View<Msg>, on: bool, some: bool, label: str, msg: Msg) {
+    let box = v.style(ui.Style { bg: .Some(if on || some { fill() } else { ui.Color.clear() }), border: .Some(if on || some { fill() } else { tint(0.28) }), border_w: 1.0, radius: 3.5, hover_bg: .Some(if on || some { accent() } else { tint(0.12) }) })
+    v.col("check", ui.Box { w: .Fixed(CHECK_W), h: .Fixed(22.0), justify: .Center }) { mut v =>
+        v.col("b", ui.Box { style: box, w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v => if on { icon(mut v, "i", "checkmark", 8.0, ink()) } else if some { icon(mut v, "i", "minus", 8.0, ink()) } }
+    }
+    v.on_click(msg.clone())
+    v.describe_label(label)
 }
 
 /// One square per container, `1/2` being one ready and one not.
@@ -556,6 +587,7 @@ fn footer(s: App, mut v: ui.View<Msg>) {
         icon(mut v, "d", if s.error.is_empty() { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 10.5, ink())
         v.text("ctx", if s.error.is_empty() { "Connected to ${s.at.name}" } else { "Trouble reaching ${s.at.name}" }, small)
         if s.loading && s.left > 0 { v.text("more", "${s.left} more to load", small) }
+        if s.marks.len() > 0 { v.text("marks", "${s.marks.len()} marked", small) }
         v.spacer("s", .Fill, .Hug)
         let lock = v.style(ui.Style { color: .Some(ink()), bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(0.14)), radius: 4.0, pad: ui.Insets.xy(7.0, 0.0), font: font(11.5, ui.FACE_MEDIUM) })
         icon(mut v, "li", if s.unlocked { "lock.open.fill" } else { "lock.fill" }, 9.5, ink())
@@ -647,7 +679,10 @@ fn drawer(s: App, mut v: ui.View<Msg>, w: f32) {
     v.col("d", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
         v.row("t", ui.Box { h: .Fixed(TOP_H), gap: 9.0, align: .Center, pad: ui.Insets { left: 16.0, right: 10.0 } }) { mut v =>
             icon(mut v, "i", k.icon(), 16.0, accent())
-            let tools: f32 = 60.0 + (if k.can_scale() { 30.0 } else { 0.0 }) + (if k.can_restart() { 30.0 } else { 0.0 }) + 36.0
+            let all = deeds(k)
+            // The first few as buttons, and the rest behind the last one.
+            let few = std.num.min(all.len(), 4)
+            let tools: f32 = 30.0 * (few + 2 + if k.has_pods() { 1u64 } else { 0u64 }).to_f32()
             v.col("n", ui.Box { gap: 1.0, w: .Fixed(std.num.max(w - 64.0 - tools, 100.0)) }) { mut v =>
                 let name = cut(mut v, s.rows[i].name, w - 70.0 - tools, font(14.0, ui.FACE_SEMIBOLD))
                 v.text("a", name, text_style(mut v, ink(), 14.0, ui.FACE_SEMIBOLD))
@@ -655,22 +690,23 @@ fn drawer(s: App, mut v: ui.View<Msg>, w: f32) {
             }
             v.spacer("s", .Fill, .Hug)
             v.row("tools", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-                if k.can_scale() { tool(mut v, "sc", "arrow.up.arrow.down", "Scale", soft(), .Ask(.Scale)) }
-                if k.can_restart() { tool(mut v, "re", "arrow.clockwise", "Restart", soft(), .Ask(.Restart)) }
-                tool(mut v, "ed", "pencil", "Edit  E", soft(), .Ask(.Edit))
-                tool(mut v, "de", "trash", "Delete  ⌘⌫", tone_color(.Bad), .Ask(.Delete))
+                if k.has_pods() { tool(mut v, "lo", "text.alignleft", "Logs  L", soft(), .Logs) }
+                for n in 0..few {
+                    let d = all[n]
+                    v.col_ix(n, ui.Box { w: .Hug }) { mut v => tool(mut v, "b", d.icon(), "${d.label().replace(" a shell in", " a shell")}  ${d.key_hint()}".trim(), if d is .Delete { tone_color(.Bad) } else { soft() }, .Ask(d)) }
+                }
+                tool(mut v, "mo", "ellipsis", "More", soft(), .OpenPal(.Actions))
                 tool(mut v, "x", "xmark", "Close  Esc", soft(), .Shut)
             }
         }
         v.row("tabs", ui.Box { h: .Fixed(43.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             tab(s, mut v, "o", "info.circle", "Overview", .Overview)
             tab(s, mut v, "y", "curlybraces", "YAML", .Yaml)
-            if s.has_logs() { tab(s, mut v, "l", "text.alignleft", "Logs", .Logs); tab(s, mut v, "sh", "terminal", "Shell", .Term) }
             v.spacer("s", .Fill, .Hug)
             if s.tab is .Yaml && k.resource == "secrets" { chip(mut v, "r", if s.reveal { "eye.slash" } else { "eye" }, if s.reveal { "Hide values" } else { "Show values" }, false, .Reveal) }
         }
         hair(mut v, "h")
-        match s.tab { .Overview => overview(s, mut v, i, w), .Term => terminal(s, mut v), _ => text_pane(s, mut v) }
+        match s.tab { .Overview => overview(s, mut v, i, w), .Yaml => text_pane(s, mut v) }
     }
 }
 
@@ -715,16 +751,10 @@ fn overview(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
 }
 
 fn text_pane(s: App, mut v: ui.View<Msg>) {
-    let logs = s.tab is .Logs
-    if logs && s.containers.len() > 1 {
-        v.row("cs", ui.Box { h: .Fixed(CHIPS_H), gap: 5.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-            for i in 0..s.containers.len() { v.col_ix(i, ui.Box { w: .Hug }) { mut v => pill(mut v, "c", s.containers[i], i == s.container, .Container(i)) } }
-        }
-    }
     if !s.text_error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", s.text_error) }; return }
     if s.text.lines.len() == 0 {
         let st = v.style(ui.Style { color: .Some(muted()), font: font(12.5, ui.FACE_REGULAR), pad: ui.Insets.all(16.0) })
-        v.text("wait", if s.text_loading { "Loading..." } else if logs { "No log lines yet" } else { "" }, st)
+        v.text("wait", if s.text_loading { "Loading..." } else { "" }, st)
         return
     }
     let n = s.text.rows.len()
@@ -735,28 +765,18 @@ fn text_pane(s: App, mut v: ui.View<Msg>) {
     v.list("text", ui.Box { style: clip, h: .Fill }, at) { mut v =>
         let plain = text_style(mut v, soft(), TEXT_PT, ui.FACE_MONO)
         let key = text_style(mut v, tone_color(.Done), TEXT_PT, ui.FACE_MONO)
-        let bad = text_style(mut v, tone_color(.Bad), TEXT_PT, ui.FACE_MONO)
         for i in first..end {
             let p = s.text.rows[i]
             let whole: view str = s.text.lines[p.line]
             let t: view str = whole[p.from..p.to]
             v.row_ix(i, ui.Box { h: .Fixed(LINE_H), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-                let colon = if logs || p.from > 0 { 0 } else { yaml_key(t) }
+                let colon = if p.from > 0 { 0 } else { yaml_key(t) }
                 if colon > 0 { v.text("k", t[0..colon], key); v.text("v", t[colon..t.len()], plain) }
-                else { v.text("v", t, if logs && looks_bad(whole) { bad } else { plain }) }
+                else { v.text("v", t, plain) }
             }
         }
     }
     v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.TextWheel(dy)), _ => .Pass } }
-}
-
-fn terminal(s: App, mut v: ui.View<Msg>) {
-    let .Some(p) = s.pane else { return }
-    let st = v.style(ui.Style { bg: .Some(rgb(0x0f1116)), clip_children: true })
-    v.col("term", ui.Box { style: st, h: .Fill }) { mut v => ui.terminal.view_pane(p, mut v) }
-    // Once the program has ended, keys go back to the app, so Escape closes the tab.
-    if s.term_over { return }
-    v.on_input() { move e => match term_input(e, p) { .Some(i) => .Send(.Term(move i)), .None => .Pass } }
 }
 
 /// Where the key of a YAML line ends, or 0.
@@ -768,8 +788,6 @@ pub fn yaml_key(l: str) -> u64 {
     }
     0
 }
-
-fn looks_bad(l: str) -> bool { l.contains("ERROR") || l.contains("level=error") || l.contains("FATAL") || l.contains("panic:") || l.contains("\"error\"") }
 
 // Overlays -----------------------------------------------------------------------------------------
 
@@ -827,21 +845,25 @@ fn palette(s: App, mut v: ui.View<Msg>) {
 }
 
 fn ask(s: App, mut v: ui.View<Msg>) {
-    let name = if s.selected() is .Some(i) { "${s.kinds[s.kind].kind} ${s.rows[i].name}" } else { "" }
-    let (title, body, yes) = match s.ask {
-        .Unlock => ("Allow changes?", "This lets the app delete, edit, scale and restart objects and open shells in this cluster until you lock it, switch cluster or quit. Your own cluster permissions still apply.", "Unlock")
-        .Delete => ("Delete $name?", "Kubernetes removes it and everything it owns. This can't be undone.", "Delete  ⌘↩")
-        .Restart => ("Restart $name?", "Its pods are replaced step by step, following its update strategy.", "Restart")
-        _ => ("Scale $name", "Set how many pods should run.", "Scale to ${s.replicas}")
-    }
+    let aims = s.aims()
+    let what = if aims.len() == 0 { "" } else if aims.len() > 1 { "${aims.len()} ${lower(plural(s.kinds[s.kind].kind))}" } else { "${s.kinds[s.kind].kind} ${s.rows[aims[0]].name}" }
+    let grave = s.ask is .Delete | .Kill | .Drain
+    let title = if s.ask is .Unlock { "Allow changes?" } else { "${s.ask.label()} $what${if s.ask is .Scale { "" } else { "?" }}" }
+    let yes = if s.ask is .Unlock { "Unlock" } else if s.ask is .Scale { "Scale to ${s.replicas}" } else if s.ask is .NodeShell { "Open shell" } else { "${s.ask.label()}${if grave { "  ⌘↩" } else { "" }}" }
     scrim(mut v, "ask", std.num.max(s.h * 0.24, 40.0)) { mut v =>
-        // Deleting takes a chord, so a stray Enter can't do it.
-        v.key(.Enter, ui.Mods { cmd: s.ask is .Delete }, .Yes)
+        // These take a chord, so a stray Enter can't do them.
+        v.key(.Enter, ui.Mods { cmd: grave }, .Yes)
         if s.ask is .Scale { v.key(.Up, ui.Mods {}, .Replicas(1)); v.key(.Down, ui.Mods {}, .Replicas(-1)) }
         v.col("c", ui.Box { gap: 11.0, pad: ui.Insets.all(20.0) }) { mut v =>
             v.text("t", title, text_style(mut v, ink(), 16.0, ui.FACE_SEMIBOLD))
             v.describe_heading()
-            v.text("b", body, text_style(mut v, soft(), 13.0, ui.FACE_REGULAR))
+            v.text("b", s.ask.explain(), text_style(mut v, soft(), 13.0, ui.FACE_REGULAR))
+            if aims.len() > 1 && !(s.ask is .Unlock) {
+                let few: Vec<str> = []
+                for i in 0..std.num.min(aims.len(), 6) { few.push(s.rows[aims[i]].name.clone()) }
+                if aims.len() > 6 { few.push("and ${aims.len() - 6} more") }
+                v.text("l", std.text.join(few, "\n"), text_style(mut v, ink(), 12.5, ui.FACE_REGULAR))
+            }
             v.text("w", "Cluster: ${s.at.name}", text_style(mut v, tone_color(.Busy), 12.5, ui.FACE_MEDIUM))
             v.row("r", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 if s.ask is .Scale {

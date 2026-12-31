@@ -1,0 +1,118 @@
+/// Everything the app can do to a cluster: one table that feeds the toolbar, the menu, the palette
+/// and the question asked first. Each deed needs changes to be unlocked.
+namespace bloodlens
+
+@derive(Copy, Eq, Show)
+pub enum Deed {
+    None, Unlock
+    Edit, Delete, Kill
+    Scale, Restart, Undo
+    Shell, Attach, Debug
+    Cordon, Uncordon, Drain, NodeShell
+    Trigger, Suspend, Resume
+    /// Opens a terminal for this cluster.
+    Terminal
+    /// Writes a new object, from a place in `CREATE`.
+    Create(u64)
+}
+
+/// New objects start from what kubectl itself writes for them, so they fit its version.
+pub const CREATE: [(str, str); 14] = [
+    ("Deployment", "deployment my-app --image=nginx --replicas=2 --port=80")
+    ("Pod", "run my-pod --image=nginx --port=80")
+    ("Service", "service clusterip my-app --tcp=80:80")
+    ("Ingress", "ingress my-app --rule=example.com/*=my-app:80")
+    ("ConfigMap", "configmap my-config --from-literal=key=value")
+    ("Secret", "secret generic my-secret --from-literal=key=value")
+    ("Job", "job my-job --image=busybox -- echo hello")
+    ("CronJob", "cronjob my-job --image=busybox --schedule=0_*_*_*_* -- echo hello")
+    ("ServiceAccount", "serviceaccount my-account")
+    ("Role", "role my-role --verb=get,list,watch --resource=pods")
+    ("RoleBinding", "rolebinding my-binding --role=my-role --serviceaccount=default:my-account")
+    ("PodDisruptionBudget", "poddisruptionbudget my-app --selector=app=my-app --min-available=1")
+    ("Namespace", "namespace my-namespace")
+    ("empty document", "")
+]
+
+/// kubectl's arguments that print entry `i` of `CREATE` and create nothing.
+pub fn create_args(i: u64, ns: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let words = CREATE[i].1.split(" ")
+    if words[0] != "run" { out.push("create") }
+    let flags: Vec<str> = ["--dry-run=client", "-o", "yaml"]
+    if words[0] != "namespace" { flags.push("--namespace=${if ns.is_empty() { "default" } else { ns.clone() }}") }
+    let put = false
+    for w in words {
+        // Everything after `--` belongs to the container.
+        if w == "--" { for f in flags { out.push(f.clone()) }; put = true }
+        out.push(w.replace("_", " "))
+    }
+    if !put { for f in flags { out.push(f.clone()) } }
+    out
+}
+
+/// What can be done to an object of this kind, the most used first.
+pub fn deeds(k: Kind) -> Vec<Deed> {
+    let out: Vec<Deed> = []
+    let core = k.group.is_empty()
+    if core && k.resource == "pods" { out.push(.Shell); out.push(.Attach); out.push(.Debug) }
+    if k.can_scale() { out.push(.Scale) }
+    if k.can_restart() { out.push(.Restart); out.push(.Undo) }
+    if k.group == "batch" && k.resource == "cronjobs" { out.push(.Trigger) }
+    if k.group == "batch" { out.push(.Suspend); out.push(.Resume) }
+    if core && k.resource == "nodes" { out.push(.Cordon); out.push(.Uncordon); out.push(.Drain); out.push(.NodeShell) }
+    out.push(.Edit)
+    out.push(.Delete)
+    if core && k.resource == "pods" { out.push(.Kill) }
+    out
+}
+
+pub fn Deed.label(d: Deed) -> str {
+    match d {
+        .None => "", .Unlock => "Unlock changes"
+        .Edit => "Edit", .Delete => "Delete", .Kill => "Force delete"
+        .Scale => "Scale", .Restart => "Restart", .Undo => "Roll back"
+        .Shell => "Open a shell in", .Attach => "Attach to", .Debug => "Debug"
+        .Cordon => "Cordon", .Uncordon => "Uncordon", .Drain => "Drain", .NodeShell => "Open a shell on"
+        .Trigger => "Run now", .Suspend => "Suspend", .Resume => "Resume"
+        .Terminal => "Open a terminal for this cluster"
+        .Create(i) => "Create ${CREATE[i].0}"
+    }
+}
+
+pub fn Deed.icon(d: Deed) -> str {
+    match d {
+        .Edit => "pencil", .Delete => "trash", .Kill => "bolt.trianglebadge.exclamationmark"
+        .Scale => "arrow.up.arrow.down", .Restart => "arrow.clockwise", .Undo => "arrow.uturn.backward"
+        .Shell | .NodeShell | .Terminal => "terminal", .Attach => "cable.connector", .Debug => "ladybug"
+        .Cordon => "pause.circle", .Uncordon => "play.circle", .Drain => "arrow.down.to.line"
+        .Trigger => "play", .Suspend => "pause", .Resume => "playpause"
+        .Create(_) => "plus"
+        _ => "lock.open"
+    }
+}
+
+pub fn Deed.key_hint(d: Deed) -> str { match d { .Shell => "S", .Edit => "E", .Delete => "⌘⌫", _ => "" } }
+
+/// Opening an editor or a terminal changes nothing by itself, so it needs no second yes.
+pub fn Deed.is_quick(d: Deed) -> bool { d is .Edit | .Shell | .Attach | .Terminal | .Create(_) | .Uncordon | .Resume }
+
+/// Whether several objects can take it at once.
+pub fn Deed.is_bulk(d: Deed) -> bool { d is .Delete | .Kill | .Restart | .Undo | .Cordon | .Uncordon | .Suspend | .Resume | .Trigger }
+
+pub fn Deed.explain(d: Deed) -> str {
+    match d {
+        .Unlock => "This lets the app change this cluster and open shells in it until you lock it, switch cluster or quit. Your own cluster permissions still apply."
+        .Delete => "Kubernetes removes it and everything it owns. This can't be undone."
+        .Kill => "The pod is forgotten at once, without waiting for its node. Its containers may still be running there. Use this only when a normal delete is stuck."
+        .Restart => "Its pods are replaced step by step, following its update strategy."
+        .Undo => "It goes back to its previous revision, step by step."
+        .Cordon => "New pods won't be placed on this node. Those already there stay."
+        .Drain => "The node is cordoned and its pods are evicted. DaemonSet pods stay, and data in emptyDir volumes is lost. Progress shows in a terminal."
+        .NodeShell => "This starts a privileged pod in kube-system and gives you a root shell on the node. The pod is removed when you type exit."
+        .Debug => "This adds a temporary busybox container to the pod. It stays listed in the pod until the pod is replaced."
+        .Trigger => "This starts one job now. The schedule stays as it is."
+        .Suspend => "Nothing new starts until you resume it."
+        _ => "Set how many pods should run."
+    }
+}

@@ -20,7 +20,18 @@ pub enum Cmd {
     Stop { id: u64 }
     /// Runs `kubectl` once in the connected context, with `input` on its standard input.
     Run { id: u64, args: Vec<str>, input: str }
+    /// Runs `helm` once in the connected context.
+    Helm { id: u64, args: Vec<str>, input: str, shape: Shape }
     Quit
+}
+
+/// What to make of a command's output.
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    /// Goes to the app as it is.
+    Text
+    /// A list of objects, turned into a table.
+    Releases, History, Charts
 }
 
 pub enum Ev {
@@ -216,7 +227,7 @@ priv struct Core {
     next_own: u64 = OWN_ID
 }
 
-priv linear struct JobArg { id: u64, file: str, cmd: std.sys.Command, input: str, out: Out }
+priv linear struct JobArg { id: u64, file: str, shape: Shape, cmd: std.sys.Command, input: str, out: Out }
 
 priv fn engine_main(move seat: Seat)
     needs { std.sys.Poll, std.sys.Threads, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
@@ -235,12 +246,16 @@ priv fn engine_main(move seat: Seat)
                 .LoadContexts { file } => {
                     let args: Vec<str> = ["config", "view", "-o", "json"]
                     if !file.is_empty() { args.push("--kubeconfig=$file") }
-                    start_job(mut jobs, 0, file, kubectl(st.env, args), "", out)
+                    start_job(mut jobs, 0, file, tool_cmd(st.env, "kubectl", args), "", .Text, out)
                 }
                 .Run { id, args, input } => {
                     let full: Vec<str> = if st.proxy.len() > 0 { st.proxy[0].at.args() } else { [] }
                     for a in args { full.push(a.clone()) }
-                    start_job(mut jobs, id, "", kubectl(st.env, full), input, out)
+                    start_job(mut jobs, id, "", tool_cmd(st.env, "kubectl", full), input, .Text, out)
+                }
+                .Helm { id, args, input, shape } => {
+                    if st.proxy.len() > 0 { for a in st.proxy[0].at.args() { args.push(a.replace("--context=", "--kube-context=")) } }
+                    start_job(mut jobs, id, "", tool_cmd(st.env, "helm", args), input, shape, out)
                 }
                 .Connect { at } => { close_all(mut st, mut poller); connect(mut st, at, out) }
                 .Disconnect => close_all(mut st, mut poller)
@@ -289,20 +304,21 @@ priv fn wait_ns(st: Core, now: u64) -> u64 {
 
 // kubectl ------------------------------------------------------------------------------------------
 
-/// `env` finds kubectl on the PATH given to the child, not on the app's own.
-priv fn kubectl(env: Vec<str>, args: [str]) -> std.sys.Command {
+/// `env` finds the program on the PATH given to the child, not on the app's own.
+priv fn tool_cmd(env: Vec<str>, name: str, args: [str]) -> std.sys.Command {
     let cmd = std.sys.command("/usr/bin/env")
-    cmd.args.push("kubectl")
+    cmd.args.push(name.clone())
     for a in args { cmd.args.push(a.clone()) }
     cmd.env = .Some(env.clone())
-    cmd.timeout_ns = 60_000_000_000
+    // Helm waits for its hooks.
+    cmd.timeout_ns = if name == "helm" { 330_000_000_000 } else { 60_000_000_000 }
     cmd
 }
 
-priv fn start_job(mut jobs: Vec<std.sys.Thread<()>>, id: u64, file: str, move cmd: std.sys.Command, input: str, out: Out)
+priv fn start_job(mut jobs: Vec<std.sys.Thread<()>>, id: u64, file: str, move cmd: std.sys.Command, input: str, shape: Shape, out: Out)
     needs { std.sys.Threads, std.sys.Process, std.os.Libc }
 {
-    match std.sys.Thread.spawn(JobArg { id, file: file.clone(), cmd: move cmd, input: input.clone(), out: out.share() }, { move a => run_job(move a) }) {
+    match std.sys.Thread.spawn(JobArg { id, file: file.clone(), shape, cmd: move cmd, input: input.clone(), out: out.share() }, { move a => run_job(move a) }) {
         .Ok(t) => jobs.push_linear(move t)
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg, .. } = move e
@@ -314,16 +330,23 @@ priv fn start_job(mut jobs: Vec<std.sys.Thread<()>>, id: u64, file: str, move cm
 }
 
 priv fn run_job(move a: JobArg) needs { std.sys.Process, std.os.Libc } {
-    let JobArg { id, file, cmd, input, out } = move a
+    let JobArg { id, file, shape, cmd, input, out } = move a
+    let name = cmd.args[0].clone()
     let (ok, text) = try {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
         if !input.is_empty() { child.write_all(input) catch { std.sys.IoError { .. } => () } }
         child.close_stdin()
         let res = child.close()?
         let ok = res.status is .Code { code: 0 }
-        (ok, if ok { res.stdout.clone() } else if res.timed_out { "kubectl took too long" } else { res.stderr.trim().clone() })
-    } catch { std.sys.IoError { kind, .. } => (false, "couldn't run kubectl: ${kind.message()}") }
-    if id != 0 { out.send(.Ran { id, ok, out: move text }) }
+        (ok, if ok { res.stdout.clone() } else if res.timed_out { "$name took too long" } else { res.stderr.trim().clone() })
+    } catch { std.sys.IoError { kind, .. } => (false, "couldn't run $name: ${kind.message()}") }
+    if !(shape is .Text) {
+        if ok {
+            try { out.send(.Page { id, page: parse_helm(shape, text)?, first: true, last: true }) }
+                catch { std.json.Bad { .. } => out.send(.Failed { id, message: "helm printed a list this app can't read", retry: false }) }
+        } else { out.send(.Failed { id, message: if text.contains("env: helm") { "Helm isn't installed. Get it with: brew install helm" } else { move text }, retry: false }) }
+    }
+    else if id != 0 { out.send(.Ran { id, ok, out: move text }) }
     else if !ok { out.send(.ContextsFailed { file, why: move text }) }
     else {
         try { let found = parse_contexts(text)?; out.send(.Contexts { file: file.clone(), found: move found }) }

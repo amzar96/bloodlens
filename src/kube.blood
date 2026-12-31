@@ -136,6 +136,13 @@ pub fn Kind.can_restart(k: Kind) -> bool {
     k.group == "apps" && (k.resource == "deployments" || k.resource == "statefulsets" || k.resource == "daemonsets")
 }
 
+/// Whether it is a pod or selects some, so that it has logs.
+pub fn Kind.has_pods(k: Kind) -> bool {
+    (k.group.is_empty() && (k.resource == "pods" || k.resource == "services" || k.resource == "replicationcontrollers"))
+        || (k.group == "apps" && k.resource != "controllerrevisions") || (k.group == "batch" && k.resource == "jobs")
+        || (k.group == "argoproj.io" && k.resource == "rollouts")
+}
+
 /// Percent-encodes everything outside RFC 3986's unreserved set, so a name can't change the path.
 pub fn url_escape(s: str) -> str {
     let out = std.bytes.Bytes.new()
@@ -353,8 +360,43 @@ pub fn merge_discovery(body: [u8], mut kinds: Vec<Kind>) fails { std.json.Bad } 
     }
 }
 
-priv fn node_str(n: std.json.DocNode, key: str) -> str {
+fn node_str(n: std.json.DocNode, key: str) -> str {
     if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+// Helm ---------------------------------------------------------------------------------------------
+
+/// Turns `helm ... -o json`, a list of flat objects, into a table.
+pub fn parse_helm(shape: Shape, body: [u8]) -> Page fails { std.json.Bad } {
+    let keys: [(str, str, bool); 7] = [("name", "Name", false), ("revision", "Revision", false), ("status", "Status", false), ("chart", "Chart", false), ("version", "Version", false), ("app_version", "App version", false), ("description", "Description", shape is .History)]
+    let page = Page {}
+    let doc = std.json.Doc.parse_bytes(body)?
+    let root = doc.root()
+    let used: Vec<u64> = []
+    for i in 0..keys.len() {
+        let has = match shape { .Releases => i != 4 && i != 6, .History => i != 0 && i != 4, _ => i == 0 || i > 3 }
+        if has { used.push(i); page.cols.push(Col { name: keys[i].1.clone(), wide: keys[i].2 }) }
+    }
+    if !(shape is .Charts) { page.cols.push(Col { name: "Age", wide: false }) }
+    let it = root.elems()
+    while it.next(root) is .Some(o) {
+        let row = Row { name: node_str(o, "name"), ns: node_str(o, "namespace"), created: helm_time(node_str(o, "updated")) }
+        for i in used { row.cells.push(if o.get(keys[i].0) is .Some(v) { v.as_str() ?? v.encode() } else { "" }) }
+        if !(shape is .Charts) { row.cells.push("") }
+        // A chart is named once per repository, and a release once per namespace.
+        row.uid = if shape is .History { row.cells[0].clone() } else { "${row.ns}/${row.name}" }
+        row.hay = lower("${row.name} ${row.ns} ${std.text.join(row.cells, " ")}")
+        page.rows.push(move row)
+    }
+    page
+}
+
+/// Helm prints `2027-01-01 03:48:31.945094 +0800 +08` in one place and RFC 3339 in another.
+fn helm_time(t: str) -> i64 {
+    let f = t.split(" ")
+    if f.len() < 3 || f[2].len() != 5 { return epoch(t) }
+    let z = f[2]
+    epoch("${f[0]}T${f[1]}${z[0..3]}:${z[3..5]}")
 }
 
 // Kubeconfig ---------------------------------------------------------------------------------------

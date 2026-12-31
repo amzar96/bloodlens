@@ -1,0 +1,456 @@
+/// The dock along the bottom: terminals, logs and editors in tabs, beside whatever else shows.
+namespace bloodlens
+
+pub const DOCK_BAR: f32 = 34.0
+/// The row of controls above a log or an editor.
+pub const DOCK_TOOLS: f32 = 36.0
+/// Room at the left of an editor for line numbers.
+pub const GUTTER: f32 = 46.0
+/// Log streams one tab may open at once.
+const FEEDS_MAX: u64 = 30
+
+@derive(Copy, Eq, Show)
+pub enum DockKind { Term, Log, Edit }
+
+/// What an editor does with its text, which goes to the command's standard input.
+pub enum Save { Replace, Apply, Helm(Vec<str>) }
+
+pub struct Pod { name: str, containers: Vec<str> }
+pub struct LogLine { stamp: str, who: str, text: str }
+/// One container's log. `who` is how its lines are signed.
+pub struct Feed { id: u64, who: str }
+
+@derive(Copy, Eq, Show)
+priv enum Seek { Object, Pods, Done }
+
+pub struct Dock {
+    id: u64
+    kind: DockKind
+    title: str
+    error: str = ""
+    /// The fetch or save under way, or 0.
+    busy: u64 = 0
+
+    pane: Option<ui.terminal.PaneState> = .None
+    /// The command to start, for the main loop.
+    start: Vec<str> = []
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    size: Option<vt.GridSize> = .None
+    /// The terminal's program has ended.
+    over: bool = false
+
+    ns: str = ""
+    seek: Seek = .Done
+    pods: Vec<Pod> = []
+    /// The container whose log shows, or all of them.
+    only: str = ""
+    feeds: Vec<Feed> = []
+    lines: Vec<LogLine> = []
+    text: Text = Text { follow: true }
+    /// Per line of `text`, how many of its bytes say where it came from.
+    heads: Vec<u64> = []
+    find: str = ""
+    stamps: bool = false
+    previous: bool = false
+
+    ed: Editor = Editor {}
+    save: Save = .Replace
+}
+
+pub enum DockMsg {
+    Pick(u64)
+    Close(u64)
+    Fold
+    Grow
+    /// The bar is held, then moved by this much in all.
+    Hold
+    Drag(f32)
+    Term(ui.terminal.PaneInput)
+    Paste
+    Pasted(str)
+    Wheel(f32)
+    Find(str)
+    Stamps
+    Previous
+    Only(str)
+    SaveLog
+    Edit(Edit)
+    Cut
+    CopyText
+    Save
+    NewTerm
+}
+
+// Geometry -----------------------------------------------------------------------------------------
+
+/// Height of the whole dock, 0 without one.
+pub fn App.dock_h(s: App) -> f32 {
+    if s.docks.len() == 0 { return 0.0 }
+    if s.dock_folded { return DOCK_BAR }
+    let most = std.num.max(s.h - TOP_H - 60.0, 120.0)
+    if s.dock_full { most } else { std.num.max(120.0, std.num.min(s.dock_size, most)) }
+}
+priv fn App.dock_w(s: App) -> f32 { std.num.max(s.w - LEFT_W, 200.0) }
+fn App.log_h(s: App) -> f32 { std.num.max(s.dock_h() - DOCK_BAR - DOCK_TOOLS, 0.0) }
+fn App.log_across(s: App) -> u64 { std.num.max(((s.dock_w() - 32.0) / s.text_cell()).to_u64(), 20) }
+/// Width of a character in logs, documents and editors.
+pub fn App.text_cell(s: App) -> f32 { s.cell_w * TEXT_PT / TERM_PT }
+
+/// Fits every tab to the dock after either changed size.
+fn App.dock_fit(mut s: App) {
+    let across = s.log_across()
+    let h = s.log_h()
+    for i in 0..s.docks.len() {
+        if s.docks[i].pane is .Some(_) { s.dock_term(i, .Resize { width_pt: s.dock_w() - 12.0, height_pt: std.num.max(s.dock_h() - DOCK_BAR - 6.0, 40.0) }) }
+        if s.docks[i].kind is .Log {
+            if s.docks[i].text.across != across { s.docks[i].text.across = across; s.docks[i].text.rewrap() }
+            s.docks[i].text.settle(h)
+        }
+    }
+    s.clamp_y()
+}
+
+pub fn Text.most(t: Text, h: f32) -> f32 { std.num.max(t.rows.len().to_f32() * LINE_H + 8.0 - h, 0.0) }
+fn Text.settle(mut t: Text, h: f32) { t.y = if t.follow { t.most(h) } else { std.num.min(t.y, t.most(h)) } }
+
+// Opening ------------------------------------------------------------------------------------------
+
+fn App.dock_add(mut s: App, move d: Dock) {
+    s.docks.push(move d)
+    s.dock = s.docks.len() - 1
+    s.dock_folded = false
+    s.focus = if s.docks[s.dock].kind is .Log { .Clear } else { .Dock }
+    s.dock_fit()
+}
+
+fn App.dock_close(mut s: App, i: u64) {
+    if i >= s.docks.len() { return }
+    for f in s.docks[i].feeds { s.out.push(.Stop { id: f.id }) }
+    if s.docks[i].busy != 0 { s.out.push(.Stop { id: s.docks[i].busy }) }
+    // The main loop ends the terminal of a tab that is gone.
+    let _ = s.docks.remove(i) catch { NotFound {} => return }
+    if s.dock > i || s.dock >= s.docks.len() { s.dock = if s.dock > 0 { s.dock - 1 } else { 0 } }
+    if s.docks.len() == 0 { s.dock_full = false }
+    s.focus = .Clear
+    s.clamp_y()
+}
+
+/// Runs a command in a new terminal tab.
+pub fn App.open_term(mut s: App, title: str, move args: Vec<str>) {
+    // Guards every terminal in one place: a program in one can change the cluster.
+    if !s.unlocked { s.say("Changes are locked", true); return }
+    let id = s.id()
+    let pane = new_pane(s.cell_w, s.cell_h, s.dock_w() - 12.0, std.num.max(s.dock_size - DOCK_BAR - 6.0, 40.0))
+    s.dock_add(Dock { id, kind: .Term, title: title.clone(), start: move args, pane: .Some(pane) })
+}
+
+/// `kubectl` pointed at this cluster, then `rest`.
+pub fn App.kubectl(s: App, ns: str, rest: [str]) -> Vec<str> {
+    let args: Vec<str> = ["kubectl"]
+    for a in s.at.args() { args.push(a.clone()) }
+    if !ns.is_empty() { args.push("--namespace=$ns") }
+    for a in rest { args.push(a.clone()) }
+    args
+}
+
+/// Starts the user's own shell with `kubectl` pointed at this cluster. The current context comes
+/// from a small file ahead of the real kubeconfig, so that one is neither copied nor changed. It is
+/// set again after the shell's own startup files, which may set KUBECONFIG themselves.
+const SHELL: str = r#"umask 077
+d=$(mktemp -d) || exit 1
+trap 'rm -rf "$d"' EXIT
+printf 'apiVersion: v1\nkind: Config\ncurrent-context: "%s"\n' "$1" > "$d/config"
+BL_KUBE="$d/config:${2:-${KUBECONFIG:-$HOME/.kube/config}}"
+export BL_KUBE KUBECONFIG="$BL_KUBE"
+sh=${SHELL:-/bin/zsh}
+case "$sh" in
+*/zsh)
+  for f in .zshenv .zprofile .zshrc; do printf '[ -f "$HOME/%s" ] && . "$HOME/%s"\n' $f $f > "$d/$f"; done
+  printf 'export KUBECONFIG="$BL_KUBE" HISTFILE="$HOME/.zsh_history"\n' >> "$d/.zshrc"
+  ZDOTDIR="$d" "$sh" -il ;;
+*/bash)
+  printf '[ -f ~/.bash_profile ] && . ~/.bash_profile || { [ -f ~/.bashrc ] && . ~/.bashrc; }\nexport KUBECONFIG="$BL_KUBE"\n' > "$d/rc"
+  "$sh" --rcfile "$d/rc" -i ;;
+*) "$sh" -i ;;
+esac"#
+
+fn App.open_shell(mut s: App) {
+    let name = s.at.name.replace("\\", "\\\\").replace("\"", "\\\"")
+    s.open_term("Terminal", ["/bin/sh", "-c", SHELL, "bloodlens", name, s.at.file.clone()])
+}
+
+/// Shows an object, or the output of a dry run, in an editor. `fetch` gets its text.
+pub fn App.open_editor(mut s: App, title: str, move save: Save) -> u64 {
+    let id = s.id()
+    let busy = s.id()
+    s.dock_add(Dock { id, kind: .Edit, title: title.clone(), save: move save, busy })
+    busy
+}
+
+/// The log of a pod, or of every pod that a workload or a service selects.
+pub fn App.open_logs(mut s: App, k: Kind, ns: str, name: str, container: str) {
+    let id = s.id()
+    let busy = s.id()
+    s.out.push(.Get { id: busy, path: k.path(ns, name), accept: "application/json" })
+    s.dock_add(Dock {
+        id, kind: .Log, title: name.clone(), ns: ns.clone(), busy, seek: if k.resource == "pods" { .Pods } else { .Object }, only: container.clone()
+        text: Text { follow: true, across: s.log_across() }
+    })
+}
+
+// Logs ---------------------------------------------------------------------------------------------
+
+/// The label selector of a workload or a service, as the API takes it.
+pub fn parse_selector(body: str) -> str {
+    let out: Vec<str> = []
+    try {
+        let doc = std.json.Doc.parse_bytes(body)?
+        let .Some(spec) = doc.root().get("spec") else { return "" }
+        let .Some(sel) = spec.get("selector") else { return "" }
+        let labels = sel.get("matchLabels") ?? sel
+        let it = labels.fields()
+        while it.next(labels) is .Some(f) { if f.value.as_str() is .Some(t) { out.push("${f.key_str()}=$t") } }
+        if sel.get("matchExpressions") is .Some(list) {
+            let e = list.elems()
+            while e.next(list) is .Some(x) {
+                let key = node_str(x, "key")
+                let vals: Vec<str> = []
+                if x.get("values") is .Some(vs) { let vi = vs.elems(); while vi.next(vs) is .Some(v) { vals.push(v.as_str() ?? "") } }
+                match node_str(x, "operator") {
+                    "In" => out.push("$key in (${std.text.join(vals, ",")})")
+                    "NotIn" => out.push("$key notin (${std.text.join(vals, ",")})")
+                    "Exists" => out.push(key)
+                    _ => out.push("!$key")
+                }
+            }
+        }
+    } catch { std.json.Bad { .. } => () }
+    std.text.join(out, ",")
+}
+
+/// The pods in one Pod or a list of them, each with its containers, those that start first last.
+pub fn parse_pods(body: str) -> Vec<Pod> {
+    let out: Vec<Pod> = []
+    try {
+        let doc = std.json.Doc.parse_bytes(body)?
+        let root = doc.root()
+        if root.get("items") is .Some(items) { let it = items.elems(); while it.next(items) is .Some(p) { out.push(pod_of(p)) } }
+        else { out.push(pod_of(root)) }
+    } catch { std.json.Bad { .. } => () }
+    out
+}
+
+priv fn pod_of(p: std.json.DocNode) -> Pod {
+    let out = Pod { name: if p.get("metadata") is .Some(m) { node_str(m, "name") } else { "" }, containers: [] }
+    let .Some(spec) = p.get("spec") else { return out }
+    for key in ["containers", "initContainers"] {
+        let .Some(list) = spec.get(key) else { continue }
+        let it = list.elems()
+        while it.next(list) is .Some(c) { out.containers.push(node_str(c, "name")) }
+    }
+    out
+}
+
+/// Every container name in the tab's pods, once each.
+pub fn Dock.containers(d: Dock) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.pods { for c in p.containers { if out.find_index({ x => x == c }) is .None { out.push(c.clone()) } } }
+    out
+}
+
+/// Opens the streams that the tab's choices ask for.
+priv fn App.feed(mut s: App, i: u64) {
+    for f in s.docks[i].feeds { s.out.push(.Stop { id: f.id }) }
+    s.docks[i].feeds.clear(); s.docks[i].lines.clear()
+    s.docks[i].error = ""
+    let want: Vec<(str, str)> = []
+    for p in s.docks[i].pods { for c in p.containers { if s.docks[i].only.is_empty() || s.docks[i].only == c { want.push((p.name.clone(), c.clone())) } } }
+    if want.len() > FEEDS_MAX { s.say("Showing the first $FEEDS_MAX of ${want.len()} logs", false) }
+    let count = std.num.min(want.len(), FEEDS_MAX)
+    let tail = std.num.max(2000 / std.num.max(count, 1), 100)
+    let many = s.docks[i].pods.len() > 1
+    for n in 0..count {
+        let (pod, box) = want[n].clone()
+        let id = s.id()
+        let who = if many && !s.docks[i].only.is_empty() { pod.clone() } else if many { "$pod/$box" } else if count > 1 { box.clone() } else { "" }
+        s.docks[i].feeds.push(Feed { id, who })
+        let old = if s.docks[i].previous { "&previous=true" } else { "&follow=true" }
+        s.out.push(.Follow { id, path: "/api/v1/namespaces/${url_escape(s.docks[i].ns)}/pods/${url_escape(pod)}/log?timestamps=true&tailLines=$tail&container=${url_escape(box)}$old" })
+    }
+    s.docks[i].relay()
+}
+
+priv fn Dock.passes(d: Dock, l: LogLine) -> bool { d.find.is_empty() || lower(l.text).contains(lower(d.find)) }
+
+priv fn Dock.show(mut d: Dock, n: u64) {
+    let l = d.lines[n].clone()
+    if !d.passes(l) { return }
+    let head = ""
+    if d.stamps && !l.stamp.is_empty() { head.push(l.stamp); head.push("  ") }
+    if !l.who.is_empty() { head.push(l.who); head.push("  ") }
+    d.heads.push(head.len())
+    d.text.push("$head${l.text}")
+}
+
+/// Rebuilds what shows from the lines kept.
+fn Dock.relay(mut d: Dock) {
+    d.text.lines.clear(); d.text.rows.clear(); d.heads.clear()
+    for n in 0..d.lines.len() { d.show(n) }
+}
+
+/// Splits `2027-01-01T03:12:55.737224Z text`.
+pub fn split_stamp(l: str) -> (str, str) {
+    let at = l.find(" ") ?? l.len()
+    if at < 20 || at > 40 || !l[0..at].ends_with("Z") { return ("", l.clone()) }
+    (l[0..at].clone(), if at + 1 <= l.len() { l[at + 1..l.len()].clone() } else { "" })
+}
+
+fn App.dock_lines(mut s: App, id: u64, lines: Vec<str>) -> bool {
+    let h = s.log_h()
+    for i in 0..s.docks.len() {
+        let .Some(f) = s.docks[i].feeds.find_index({ f => f.id == id }) else { continue }
+        let who = s.docks[i].feeds[f].who.clone()
+        let had = s.docks[i].lines.len()
+        for l in lines {
+            let (stamp, text) = split_stamp(l)
+            s.docks[i].lines.push(LogLine { stamp, who: who.clone(), text })
+        }
+        // Several logs arrive in turns, so put them in order of time.
+        let late = s.docks[i].feeds.len() > 1 && had > 0 && s.docks[i].lines[had].stamp < s.docks[i].lines[had - 1].stamp
+        let over = s.docks[i].lines.len() > LOG_KEEP + 2000
+        if over { s.docks[i].lines.drop_front(s.docks[i].lines.len() - LOG_KEEP) }
+        if late { s.docks[i].lines.sort_by({ a, b => a.stamp.cmp(b.stamp) }) }
+        if late || over {
+            let before = s.docks[i].text.rows.len()
+            s.docks[i].relay()
+            let after = s.docks[i].text.rows.len()
+            // Rows left the top: keep the ones being read in place.
+            if over && after < before { s.docks[i].text.y = std.num.max(s.docks[i].text.y - (before - after).to_f32() * LINE_H, 0.0) }
+        } else { for n in had..s.docks[i].lines.len() { s.docks[i].show(n) } }
+        s.docks[i].text.settle(h)
+        return true
+    }
+    false
+}
+
+/// A document one of the tabs asked for.
+fn App.dock_doc(mut s: App, id: u64, body: str) -> bool {
+    let .Some(i) = s.docks.find_index({ d => d.busy == id }) else { return false }
+    s.docks[i].busy = 0
+    if s.docks[i].kind is .Edit { s.docks[i].ed = Editor.of(strip_managed(body)); return true }
+    match s.docks[i].seek {
+        .Object => {
+            let sel = parse_selector(body)
+            if sel.is_empty() { s.docks[i].error = "This object selects no pods, so it has no logs."; return true }
+            let next = s.id()
+            s.docks[i].busy = next
+            s.docks[i].seek = .Pods
+            s.out.push(.Get { id: next, path: "/api/v1/namespaces/${url_escape(s.docks[i].ns)}/pods?limit=100&labelSelector=${url_escape(sel)}", accept: "application/json" })
+        }
+        .Pods => {
+            s.docks[i].seek = .Done
+            s.docks[i].pods = parse_pods(body)
+            if s.docks[i].pods.len() == 0 { s.docks[i].error = "No pods are running for this object." }
+            // Side containers are often noisy: begin with the main one.
+            if s.docks[i].only.is_empty() && s.docks[i].pods.len() > 0 && s.docks[i].pods[0].containers.len() > 0 { s.docks[i].only = s.docks[i].pods[0].containers[0].clone() }
+            s.feed(i)
+        }
+        .Done => ()
+    }
+    true
+}
+
+fn App.dock_failed(mut s: App, id: u64, why: str) -> bool {
+    for i in 0..s.docks.len() {
+        if s.docks[i].busy == id { s.docks[i].busy = 0; s.docks[i].error = why.clone(); return true }
+        if s.docks[i].feeds.find_index({ f => f.id == id }) is .Some(f) {
+            // One container without a log is no reason to hide the others.
+            if s.docks[i].lines.len() == 0 { s.docks[i].error = why.clone() }
+            return true
+        }
+    }
+    false
+}
+
+/// The answer to a save, or to the dry run that filled a new editor.
+fn App.dock_ran(mut s: App, id: u64, ok: bool, out: str) -> bool {
+    let .Some(i) = s.docks.find_index({ d => d.busy == id }) else { return false }
+    s.docks[i].busy = 0
+    if !ok { s.docks[i].error = out.clone(); return true }
+    if s.docks[i].ed.text().is_empty() { s.docks[i].ed = Editor.of(out.trim()); return true }
+    s.say(out.trim(), false)
+    s.dock_close(i)
+    true
+}
+
+// Input --------------------------------------------------------------------------------------------
+
+fn App.dock_term(mut s: App, i: u64, e: ui.terminal.PaneInput) {
+    let acts: Vec<ui.terminal.PaneAction> = []
+    let now = s.mono
+    match std.mem.replace(mut s.docks[i].pane, .None) {
+        .Some(p) => { let q = move p; q.handle_input(e, now, mut acts); s.docks[i].pane = .Some(move q) }
+        .None => ()
+    }
+    // Copy only when the user asks: a program in a pod may not write to the clipboard.
+    if e is .Copy { for a in acts { if a is .CopyText(t) { s.clip = t.clone() } } }
+    s.docks[i].act(move acts)
+}
+
+pub fn Dock.act(mut d: Dock, move acts: Vec<ui.terminal.PaneAction>) {
+    for a in acts {
+        match a {
+            .SendBytes(b) => d.tx.push_bytes(b.view_of())
+            .ResizePty { size, .. } => d.size = .Some(size)
+            _ => ()
+        }
+    }
+}
+
+fn App.dock_do(mut s: App, move m: DockMsg) {
+    if m is .NewTerm { s.update(.Ask(.Terminal)); return }
+    if s.docks.len() == 0 { return }
+    let i = s.dock
+    let h = s.log_h()
+    match move m {
+        .NewTerm => ()
+        .Pick(n) => if n < s.docks.len() { s.dock = n; s.dock_folded = false; s.focus = if s.docks[n].kind is .Log { .Clear } else { .Dock }; s.dock_fit() }
+        .Close(n) => s.dock_close(n)
+        .Fold => { s.dock_folded = !s.dock_folded; s.dock_fit() }
+        .Grow => { s.dock_full = !s.dock_full; s.dock_folded = false; s.dock_fit() }
+        .Hold => s.dock_held = s.dock_h()
+        .Drag(dy) => { s.dock_size = std.num.max(120.0, s.dock_held - dy); s.dock_full = false; s.dock_folded = false; s.dock_fit() }
+        .Term(e) => s.dock_term(i, e)
+        .Paste => s.want_paste = true
+        .Pasted(t) => match s.docks[i].kind {
+            .Term => s.dock_term(i, .Paste(t.clone()))
+            .Edit => { s.docks[i].ed.apply(.Type(t.clone())); s.docks[i].ed.follow(h) }
+            .Log => ()
+        }
+        .Wheel(dy) => if s.docks[i].kind is .Edit { s.docks[i].ed.scroll(dy, h) } else {
+            let most = s.docks[i].text.most(h)
+            s.docks[i].text.y = clamp(s.docks[i].text.y + dy, 0.0, most)
+            s.docks[i].text.follow = s.docks[i].text.y >= most - 1.0
+        }
+        .Find(t) => { s.docks[i].find = move t; s.docks[i].relay(); s.docks[i].text.follow = true; s.docks[i].text.settle(h) }
+        .Stamps => { s.docks[i].stamps = !s.docks[i].stamps; s.docks[i].relay(); s.docks[i].text.settle(h) }
+        .Previous => { s.docks[i].previous = !s.docks[i].previous; s.feed(i) }
+        .Only(c) => { s.docks[i].only = move c; s.feed(i) }
+        .SaveLog => { s.save_name = "${s.docks[i].title}.log"; s.save_text = std.text.join(s.docks[i].text.lines, "\n") }
+        .Edit(e) => { if s.docks[i].busy == 0 { s.docks[i].ed.apply(move e); s.docks[i].ed.follow(h) } }
+        .Cut => { s.clip = s.docks[i].ed.selected(); if !s.clip.is_empty() { s.docks[i].ed.apply(.Del) } }
+        .CopyText => s.clip = if s.docks[i].kind is .Edit { s.docks[i].ed.selected() } else { std.text.join(s.docks[i].text.lines, "\n") }
+        .Save => if s.docks[i].kind is .Edit && s.docks[i].busy == 0 {
+            if !s.unlocked { s.say("Changes are locked", true); return }
+            let id = s.id()
+            s.docks[i].busy = id
+            s.docks[i].error = ""
+            let input = s.docks[i].ed.text()
+            match s.docks[i].save {
+                .Replace => s.out.push(.Run { id, args: ["replace", "-f", "-"], input })
+                .Apply => s.out.push(.Run { id, args: ["apply", "-f", "-"], input })
+                .Helm(args) => s.out.push(.Helm { id, args: args.clone(), input, shape: .Text })
+            }
+        }
+    }
+}

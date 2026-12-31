@@ -1,0 +1,212 @@
+/// Draws the dock.
+namespace bloodlens
+
+fn dock(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let st = v.style(ui.Style { bg: .Some(panel()), clip_children: true })
+    v.col("dock", ui.Box { style: st, h: .Fixed(h) }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(rgb(0x191b1e)), pad: ui.Insets { left: 8.0, right: 8.0 } })
+        v.row("bar", ui.Box { style: bar, h: .Fixed(DOCK_BAR), gap: 4.0, align: .Center }) { mut v =>
+            let each = std.num.max(std.num.min((w - 150.0) / s.docks.len().to_f32() - 4.0, 210.0), 44.0)
+            for i in 0..s.docks.len() { dock_tab(s, mut v, i, each) }
+            tool(mut v, "new", "plus", "New terminal  ⌘T", soft(), .Dock(.NewTerm))
+            v.spacer("s", .Fill, .Hug)
+            tool(mut v, "full", if s.dock_full { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, if s.dock_full { "Smaller" } else { "Larger" }, soft(), .Dock(.Grow))
+            tool(mut v, "fold", if s.dock_folded { "chevron.up" } else { "chevron.down" }, if s.dock_folded { "Show  ⌘J" } else { "Hide  ⌘J" }, soft(), .Dock(.Fold))
+        }
+        v.on_drag() { e => match e.kind { .Start => .Some(.Dock(.Hold)), .Move => .Some(.Dock(.Drag(e.dy))), _ => .None } }
+        if s.dock_folded || s.dock >= s.docks.len() { return }
+        v.col_at("body", s.docks[s.dock].id, ui.Box { h: .Fill }) { mut v =>
+            match s.docks[s.dock].kind { .Term => terminal(s, mut v), .Log => log_pane(s, mut v, w), .Edit => edit_pane(s, mut v, w) }
+        }
+    }
+}
+
+fn dock_tab(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let on = i == s.dock && !s.dock_folded
+    let st = v.style(ui.Style { bg: .Some(if on { panel() } else { ui.Color.clear() }), hover_bg: .Some(if on { panel() } else { tint(0.06) }), radius: 5.0, pad: ui.Insets { left: 8.0, right: 2.0 } })
+    v.row_at("tab", s.docks[i].id, ui.Box { style: st, w: .Fixed(w), h: .Fixed(26.0), gap: 5.0, align: .Center }) { mut v =>
+        icon(mut v, "i", match s.docks[i].kind { .Term => "terminal", .Log => "text.alignleft", .Edit => "pencil" }, 10.5, if on { accent() } else { muted() })
+        let title = cut(mut v, s.docks[i].title, w - 58.0, font(12.0, ui.FACE_REGULAR))
+        v.text("t", title, text_style(mut v, if on { ink() } else { soft() }, 12.0, ui.FACE_REGULAR))
+        v.spacer("s", .Fill, .Hug)
+        let xs = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(0.14)), radius: 4.0 })
+        v.col("x", ui.Box { style: xs, w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v => icon(mut v, "i", "xmark", 8.5, muted()) }
+        v.on_click(.Dock(.Close(i)))
+        v.describe_label("Close ${s.docks[i].title}")
+    }
+    v.on_click(.Dock(.Pick(i)))
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    v.describe_label(s.docks[i].title)
+}
+
+fn terminal(s: App, mut v: ui.View<Msg>) {
+    let d: view Dock = s.docks[s.dock]
+    let .Some(p) = d.pane else { return }
+    let st = v.style(ui.Style { bg: .Some(rgb(0x0f1116)), clip_children: true, pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 2.0 } })
+    v.col("term", ui.Box { style: st, h: .Fill }) { mut v => ui.terminal.view_pane(p, mut v) }
+    // Once the program has ended, keys go back to the app.
+    if d.over { return }
+    v.on_input() { move e =>
+        if e.kind is .Key { key: .Char { ch }, .. } { if e.mods.cmd && ch == 'v' { return .Send(.Dock(.Paste)) } }
+        match term_input(e, p) { .Some(i) => .Send(.Dock(.Term(move i))), .None => .Pass }
+    }
+}
+
+/// A button that stays pressed.
+fn toggle(mut v: ui.View<Msg>, key: str, name: str, label: str, on: bool, msg: Msg) {
+    tool(mut v, key, name, label, if on { accent() } else { soft() }, msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+fn log_pane(s: App, mut v: ui.View<Msg>, w: f32) {
+    let d: view Dock = s.docks[s.dock]
+    v.row("tools", ui.Box { h: .Fixed(DOCK_TOOLS), gap: 5.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let names = d.containers()
+        if names.len() > 1 {
+            pill(mut v, "all", "All containers", d.only.is_empty(), .Dock(.Only("")))
+            for i in 0..std.num.min(names.len(), 5) { v.col_ix(i, ui.Box { w: .Hug }) { mut v => pill(mut v, "c", names[i], d.only == names[i], .Dock(.Only(names[i].clone()))) } }
+        }
+        let note = if d.pods.len() > 1 { "${d.pods.len()} pods" } else { "" }
+        v.text("n", if d.find.is_empty() { note } else { "${d.text.lines.len()} of ${d.lines.len()} lines" }, text_style(mut v, muted(), 12.0, ui.FACE_REGULAR))
+        v.spacer("s", .Fill, .Hug)
+        let spec = search(mut v, std.num.min(w * 0.25, 220.0))
+        v.field("find", "Show lines with", d.find, spec, { move t => Msg.Dock(.Find(move t)) })
+        toggle(mut v, "ts", "clock", "Times", d.stamps, .Dock(.Stamps))
+        toggle(mut v, "old", "clock.arrow.circlepath", "Before the last restart", d.previous, .Dock(.Previous))
+        tool(mut v, "copy", "doc.on.doc", "Copy", soft(), .Dock(.CopyText))
+        tool(mut v, "save", "square.and.arrow.down", "Save to a file", soft(), .Dock(.SaveLog))
+    }
+    hair(mut v, "h")
+    if !d.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => problem(mut v, "e", d.error) }; return }
+    if d.text.lines.len() == 0 {
+        let st = v.style(ui.Style { color: .Some(muted()), font: font(12.5, ui.FACE_REGULAR), pad: ui.Insets.all(16.0) })
+        v.text("wait", if d.busy != 0 { "Loading..." } else if d.lines.len() > 0 { "No line has \"${d.find}\"" } else { "No log lines yet" }, st)
+        return
+    }
+    let n = d.text.rows.len()
+    let first = std.num.min((d.text.y / LINE_H).to_u64(), n)
+    let end = std.num.min(first + (s.log_h() / LINE_H).to_u64() + 2, n)
+    let clip = v.style(ui.Style { bg: .Some(rgb(0x17191c)), clip_children: true })
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * LINE_H - d.text.y, sticky: .None, count: n }
+    v.list("text", ui.Box { style: clip, h: .Fill }, at) { mut v =>
+        let plain = text_style(mut v, soft(), TEXT_PT, ui.FACE_MONO)
+        let head = text_style(mut v, tone_color(.Done), TEXT_PT, ui.FACE_MONO)
+        let bad = text_style(mut v, tone_color(.Bad), TEXT_PT, ui.FACE_MONO)
+        let warn = text_style(mut v, tone_color(.Busy), TEXT_PT, ui.FACE_MONO)
+        for i in first..end {
+            let p = d.text.rows[i]
+            let whole: view str = d.text.lines[p.line]
+            let cut_at = std.num.max(std.num.min(d.heads[p.line], p.to), p.from)
+            let look = match log_tone(whole) { .Bad => bad, .Busy => warn, _ => plain }
+            v.row_ix(i, ui.Box { h: .Fixed(LINE_H), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                if cut_at > p.from { v.text("h", whole[p.from..cut_at], head) }
+                v.text("v", whole[cut_at..p.to], look)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.Dock(.Wheel(dy))), _ => .Pass } }
+}
+
+/// How bad a log line says it is.
+pub fn log_tone(l: str) -> Tone {
+    if l.contains("ERROR") || l.contains("level=error") || l.contains("FATAL") || l.contains("panic:") || l.contains("\"error\"") || l.contains("\"level\":\"error\"") { return .Bad }
+    if l.contains("WARN") || l.contains("level=warn") || l.contains("\"level\":\"warn") { return .Busy }
+    .None
+}
+
+fn edit_pane(s: App, mut v: ui.View<Msg>, w: f32) {
+    let d: view Dock = s.docks[s.dock]
+    v.row("tools", ui.Box { h: .Fixed(DOCK_TOOLS), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let note = if d.busy != 0 { if d.ed.lines.len() > 1 { "Saving..." } else { "Loading..." } } else if d.ed.dirty { "Not saved" } else { "" }
+        v.text("n", note, text_style(mut v, if d.ed.dirty { tone_color(.Busy) } else { muted() }, 12.0, ui.FACE_REGULAR))
+        v.spacer("s", .Fill, .Hug)
+        pill(mut v, "no", "Cancel", false, .Dock(.Close(s.dock)))
+        pill(mut v, "yes", match d.save { .Replace => "Save  ⌘S", .Apply => "Create  ⌘S", .Helm(_) => "Install  ⌘S" }, true, .Dock(.Save))
+    }
+    hair(mut v, "h")
+    if !d.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => problem(mut v, "e", d.error) } }
+    let cell = s.text_cell()
+    let e: view Editor = d.ed
+    let first = std.num.min((e.y / LINE_H).to_u64(), e.lines.len())
+    let end = std.num.min(first + (s.log_h() / LINE_H).to_u64() + 2, e.lines.len())
+    // Characters off to the left, so the caret of a long line stays in view.
+    let across = std.num.max(((w - GUTTER - 24.0) / cell).to_u64(), 10)
+    let col = column(e.lines[e.caret.line], e.caret.at)
+    let skip = if col + 2 > across { col + 2 - across } else { 0 }
+    let span = e.span()
+    let st = v.style(ui.Style { bg: .Some(rgb(0x17191c)), clip_children: true })
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * LINE_H - e.y, sticky: .None, count: e.lines.len() }
+    v.list("edit", ui.Box { style: st, h: .Fill }, at) { mut v =>
+        let plain = text_style(mut v, ink(), TEXT_PT, ui.FACE_MONO)
+        let key = text_style(mut v, tone_color(.Done), TEXT_PT, ui.FACE_MONO)
+        let dim = v.style(ui.Style { color: .Some(muted()), font: ui.Font.aligned(TEXT_PT, ui.FACE_MONO, .Right), pad: ui.Insets { right: 12.0 } })
+        let mark = box_style(mut v, accent().with_alpha(0.35))
+        let bar = box_style(mut v, ink())
+        for i in first..end {
+            let l: view str = e.lines[i]
+            let from = byte_at(l, skip)
+            // Only what fits: a line may be a megabyte long.
+            let to = byte_at(l, skip + across + 2)
+            v.stack_ix(i, ui.Box { h: .Fixed(LINE_H) }) { mut v =>
+                if span is .Some((a, b)) { if i >= a.line && i <= b.line {
+                    let c0 = if i == a.line { column(l, a.at) } else { 0 }
+                    let c1 = if i == b.line { column(l, b.at) } else { column(l, l.len()) + 1 }
+                    let x0 = std.num.max(c0, skip) - skip
+                    let x1 = std.num.min(std.num.max(c1, skip) - skip, across + 2)
+                    if x1 > x0 { v.row("sel", ui.Box { h: .Fixed(LINE_H) }) { mut v => v.spacer("s", .Fixed(GUTTER + x0.to_f32() * cell), .Fill); v.rect("r", ui.Box { style: mark, w: .Fixed((x1 - x0).to_f32() * cell), h: .Fixed(LINE_H) }) } }
+                } }
+                v.row("l", ui.Box { h: .Fixed(LINE_H), align: .Center }) { mut v =>
+                    v.text_box("n", "${i + 1}", .Fixed(GUTTER), .Hug, dim)
+                    let t: view str = l[from..to]
+                    let colon = if skip > 0 { 0 } else { yaml_key(t) }
+                    if colon > 0 { v.text("k", t[0..colon], key); v.text("v", t[colon..t.len()], plain) } else { v.text("v", t, plain) }
+                }
+                if i == e.caret.line && d.busy == 0 { v.row("caret", ui.Box { h: .Fixed(LINE_H) }) { mut v => v.spacer("s", .Fixed(GUTTER + (col - skip).to_f32() * cell - 0.5), .Fill); v.rect("r", ui.Box { style: bar, w: .Fixed(1.5), h: .Fixed(LINE_H) }) } }
+            }
+        }
+    }
+    v.on_input() { move ev => match edit_input(ev, e, cell, skip, (s.log_h() / LINE_H).to_i64()) { .Some(m) => .Send(.Dock(move m)), .None => .Pass } }
+    v.describe_label("YAML editor")
+}
+
+priv fn go(to: Go, extend: bool) -> Option<DockMsg> { .Some(.Edit(.Go { to, extend })) }
+
+/// Turns a window event into an edit. None leaves it to the app.
+fn edit_input(ev: ui.InputEvent, e: Editor, cell: f32, skip: u64, page: i64) -> Option<DockMsg> {
+    let m = ev.mods
+    match ev.kind {
+        .Text { text } => .Some(.Edit(.Type(text.clone())))
+        .Wheel { dy, .. } => .Some(.Wheel(dy))
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .None }
+            let line = std.num.min(((ev.y + e.y) / LINE_H).to_u64(), e.lines.len() - 1)
+            if clicks >= 3 { return .Some(.Edit(.Line(line))) }
+            .Some(.Edit(.Click { spot: spot_at(ev.x, line, e, cell, skip), extend: m.shift }))
+        }
+        // Moves arrive here only while the button is down, or while just passing over.
+        .Move => if e.held { .Some(.Edit(.Click { spot: spot_at(ev.x, std.num.min((std.num.max(ev.y + e.y, 0.0) / LINE_H).to_u64(), e.lines.len() - 1), e, cell, skip), extend: true })) } else { .None }
+        .Up { .. } => .Some(.Edit(.Release))
+        .Key { key, .. } => {
+            match key {
+                .Char { ch } => {
+                    if !m.cmd { return .None }
+                    if ch == 'v' { .Some(.Paste) } else if ch == 'c' { .Some(.CopyText) } else if ch == 'x' { .Some(.Cut) } else if ch == 'a' { .Some(.Edit(.All)) }
+                    else if ch == 'z' || ch == 'Z' { .Some(.Edit(if m.shift { .Redo } else { .Undo })) } else { .None }
+                }
+                // Handled here, or the window would take it as its own shortcut.
+                .Space => .Some(.Edit(.Type(" ")))
+                .Enter => .Some(.Edit(.Enter)), .Tab => .Some(.Edit(.Tab)), .Backspace => .Some(.Edit(.Back)), .Delete => .Some(.Edit(.Del))
+                .Left => go(if m.cmd { .Home } else if m.opt { .WordLeft } else { .Left }, m.shift)
+                .Right => go(if m.cmd { .End } else if m.opt { .WordRight } else { .Right }, m.shift)
+                .Up => go(if m.cmd { .Top } else { .Up }, m.shift), .Down => go(if m.cmd { .Bottom } else { .Down }, m.shift)
+                .Home => go(.Home, m.shift), .End => go(.End, m.shift), .PageUp => go(.Page(-page), m.shift), .PageDown => go(.Page(page), m.shift)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn spot_at(x: f32, line: u64, e: Editor, cell: f32, skip: u64) -> Spot {
+    Spot { line, at: byte_at(e.lines[line], (std.num.max(x - GUTTER, 0.0) / cell + 0.5).to_u64() + skip) }
+}
