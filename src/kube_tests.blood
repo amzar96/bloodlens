@@ -27,7 +27,7 @@ test "a truncated body fails instead of giving a short list" {
 
 test "paths can't be escaped by a hostile name" {
     let ks = builtin_kinds()
-    assert ks.len() == 30 && ks[0].path("kube-system", "a") == "/api/v1/namespaces/kube-system/pods/a"
+    assert ks.len() == 32 && ks[0].path("kube-system", "a") == "/api/v1/namespaces/kube-system/pods/a"
     assert ks[1].path("", "") == "/apis/apps/v1/deployments"
     assert ks[0].path("../x", "a?b/c") == "/api/v1/namespaces/..%2Fx/pods/a%3Fb%2Fc"
     assert ks[1].arg() == "deployments.v1.apps"
@@ -69,7 +69,7 @@ test "discovery adds custom kinds once and skips what can't be watched" {
     let doc = r#"{"items":[{"metadata":{"name":"apps"},"versions":[{"version":"v1","resources":[{"resource":"deployments","responseKind":{"kind":"Deployment"},"scope":"Namespaced","verbs":["list","watch"]}]}]},
 {"metadata":{"name":"argoproj.io"},"versions":[{"version":"v1","resources":[{"resource":"rollouts","responseKind":{"kind":"Rollout"},"scope":"Namespaced","verbs":["list","watch"]},{"resource":"x","responseKind":{"kind":"X"},"scope":"Cluster","verbs":["create"]}]},{"version":"v1alpha1","resources":[{"resource":"rollouts","responseKind":{"kind":"Rollout"},"scope":"Namespaced","verbs":["list","watch"]}]}]}]}"#
     merge_discovery(doc, mut ks)?
-    assert ks.len() == n + 1 && ks[n].version == "v1" && ks[n].section == .Custom && ks[n].namespaced
+    assert ks.len() == n + 1 && ks[n].version == "v1" && ks[n].section == .GitOps && ks[n].namespaced
 }
 
 test "a row's health comes from the columns its kind has" {

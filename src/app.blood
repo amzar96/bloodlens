@@ -30,7 +30,7 @@ const WARN_KEEP: u64 = 100
 pub enum Phase { Picking, Connecting, Connected }
 
 @derive(Copy, Eq, Show)
-pub enum Tab { Overview, Yaml }
+pub enum Tab { Overview, Yaml, Values }
 
 @derive(Copy, Eq, Show)
 pub enum Pal { Closed, All, Namespaces, Contexts, Actions }
@@ -87,6 +87,9 @@ pub enum Msg {
     /// Asks to open a port: `pod/x` or `service/x`, its namespace and port.
     Forward(str, str, u64)
     Browse(str)
+    /// A chart and its version, to install or to upgrade to.
+    Chart(str, str)
+    Rollback(str)
     /// The text field of a question.
     Entry(str)
     Reveal
@@ -206,7 +209,7 @@ pub struct App {
     kinds: Vec<Kind> = []
     kind: u64 = 0
     /// Closed sidebar sections, one per `SECTIONS`.
-    folded: [bool; 8] = [false, false, false, false, true, true, true, true]
+    folded: [bool; 11] = [false, false, false, false, true, false, false, false, true, true, true]
     /// The overview shows instead of a table.
     over: bool = false
     gauges: Vec<Gauge> = []
@@ -278,6 +281,17 @@ pub struct App {
     /// Where the CPU and memory columns are, when the table has them.
     use_at: Option<u64> = .None
 
+    helm_watch: u64 = 0
+    helm_busy: bool = false
+    helm_again: bool = false
+    vers_id: u64 = 0
+    hist_id: u64 = 0
+    man_id: u64 = 0
+    repo_id: u64 = 0
+    want_chart: str = ""
+    want_version: str = ""
+    want_rev: str = ""
+
     forwards: Vec<Fwd> = []
     want_forward: Fwd = Fwd {}
     entry: str = ""
@@ -323,7 +337,7 @@ pub struct App {
 }
 
 @derive(Copy, Eq)
-pub enum Focus { Keep, Clear, Filter, Clusters, Palette, Dock }
+pub enum Focus { Keep, Clear, Filter, Clusters, Palette, Dock, Entry }
 
 fn App.id(mut s: App) -> u64 { s.next_id += 1; s.next_id }
 
@@ -410,6 +424,7 @@ priv fn App.load(mut s: App) {
     s.table = 0
     for g in s.gauges { s.out.push(.Stop { id: g.id }) }
     if s.warns_id != 0 { s.out.push(.Stop { id: s.warns_id }) }
+    if s.helm_watch != 0 { s.out.push(.Stop { id: s.helm_watch }); s.helm_watch = 0 }
     s.gauges.clear(); s.warns.clear(); s.warns_id = 0
     s.close_drawer()
     s.use_at = .None
@@ -436,6 +451,7 @@ priv fn App.load(mut s: App) {
         return
     }
     if s.kinds[s.kind].group == "local" { s.list_forwards(); return }
+    if s.kinds[s.kind].group == "helm" { s.load_helm(); return }
     s.table = s.id()
     let path = s.kinds[s.kind].path(s.ns, "")
     s.out.push(.Watch { id: s.table, path })
@@ -690,6 +706,8 @@ priv fn App.stop_text(mut s: App) {
     s.details = Details {}
     s.details_stale = false
     s.cert = Part { title: "" }; s.cert_id = 0
+    s.vers_id = 0; s.hist_id = 0; s.man_id = 0
+    s.want_chart = ""
     s.text = Text { across: s.across() }
     s.text_loading = false
     s.text_error = ""
@@ -710,6 +728,15 @@ priv fn App.load_tab(mut s: App) {
     let k = s.current_kind()
     let ns = s.rows[i].ns.clone()
     let name = s.rows[i].name.clone()
+    if k.group == "helm" {
+        if s.tab is .Overview { s.ask_helm(); return }
+        if k.resource == "charts" { s.tab = .Overview; s.ask_helm(); return }
+        s.text_id = s.id()
+        s.text_loading = true
+        let args: Vec<str> = if s.tab is .Values { ["get", "values", name, "--namespace=$ns", "-o", "yaml"] } else { ["get", "manifest", name, "--namespace=$ns"] }
+        s.out.push(.Helm { id: s.text_id, args, input: "", shape: .Text })
+        return
+    }
     match s.tab {
         .Overview => {
             s.events.clear()
@@ -719,7 +746,7 @@ priv fn App.load_tab(mut s: App) {
             let base = if ns.is_empty() { "/api/v1/events" } else { "/api/v1/namespaces/${url_escape(ns)}/events" }
             s.out.push(.Watch { id: s.events_id, path: "$base?fieldSelector=${url_escape("involvedObject.uid=${s.sel}")}" })
         }
-        .Yaml => {
+        _ => {
             s.text_id = s.id()
             s.text_loading = true
             s.out.push(.Get { id: s.text_id, path: k.path(ns, name), accept: YAML_ACCEPT })
@@ -756,9 +783,9 @@ priv fn App.watch_kin(mut s: App) {
     }
 }
 
-priv fn App.show_yaml(mut s: App) {
+fn App.show_yaml(mut s: App) {
     let secret = s.kinds[s.kind].resource == "secrets" && !s.reveal
-    let body = if secret { mask_secret(s.raw) } else { s.raw.clone() }
+    let body = if secret { mask_secret(s.raw) } else if s.kinds[s.kind].group == "helm" && s.tab is .Yaml && !s.reveal { mask_manifest(s.raw) } else { s.raw.clone() }
     s.text.lines.clear()
     s.text.rows.clear()
     for l in body.lines() { s.text.push(clean_line(l)) }
@@ -835,7 +862,14 @@ pub fn App.apply(mut s: App, move ev: Ev) {
                 if first { let kind = s.gauges[g].kind; s.gauges[g] = Gauge { kind, id, cols: page.cols.clone() } }
                 s.gauges[g].ready = last
                 let _ = s.tally(id, .Added, page.rows)
+            } else if s.helm_page(id, page) { ()
             } else if id == s.table {
+                if s.kinds[s.kind].group == "helm" {
+                    s.helm_busy = false
+                    if s.helm_again { s.list_helm() }
+                    // A changed release has a new history.
+                    if s.open && s.tab is .Overview && s.rows.len() > 0 { s.ask_helm() }
+                }
                 if first { s.cols = page.cols.clone(); s.add_use_cols(); s.fresh.clear(); s.relisting = s.rows.len() > 0 }
                 s.left = page.remaining
                 if s.relisting {
@@ -871,6 +905,7 @@ pub fn App.apply(mut s: App, move ev: Ev) {
                 s.namespaces.sort_by({ a, b => a.cmp(b) })
             } else if id == s.events_id {
                 for c in items { for r in c.page.rows { s.events.push(event_line(s.event_cols, r)) } }
+            } else if id == s.helm_watch { s.list_helm()
             } else if id != s.table {
                 for c in items { if !s.tally(id, c.verb, c.page.rows) && !s.kin_rows(id, c.verb, c.page.rows) { break } }
             } else {
@@ -912,7 +947,8 @@ pub fn App.apply(mut s: App, move ev: Ev) {
         }
         .Lines { id, lines } => { let _ = s.dock_lines(id, lines) }
         .Failed { id, message, .. } => {
-            if id == s.table { s.error = move message; s.loading = false }
+            if id == s.table { s.error = move message; s.loading = false; s.helm_busy = false }
+            else if id != 0 && (id == s.vers_id || id == s.hist_id) { let _ = s.helm_page(id, Page {}) }
             else if s.gauges.find_index({ g => g.id == id }) is .Some(g) { s.gauges[g].error = move message }
             else if s.dock_failed(id, message) { }
             else if id == s.details_id { s.details_id = 0 }
@@ -934,7 +970,10 @@ pub fn App.apply(mut s: App, move ev: Ev) {
             s.forwards[i].error = move why
             s.list_forwards()
         }
-        .Ran { id, ok, out } => if id == s.cert_id { if ok { s.cert = parse_cert(out) } } else if !s.dock_ran(id, ok, out) { s.say(short(out), !ok) }
+        .Ran { id, ok, out } => if id == s.cert_id { if ok { s.cert = parse_cert(out) } }
+            else if s.helm_text(id, ok, out) { () }
+            else if id == s.repo_id && ok && !s.over && s.kinds[s.kind].resource == "charts" { s.say(short(out), false); s.load() }
+            else if !s.dock_ran(id, ok, out) { s.say(short(out), !ok) }
     }
 }
 
@@ -974,12 +1013,28 @@ priv fn App.find(mut s: App) {
                 let name = s.rows[r].name.clone()
                 if s.pal is .Actions && s.marks.len() < 2 {
                     if k.has_pods() { all.push(Hit { label: "Show logs", hint: "L", act: .Logs }) }
-                    all.push(Hit { label: "Show YAML", hint: "Y", act: .Show(.Yaml) })
+                    if k.group != "local" && k.resource != "charts" { all.push(Hit { label: "Show YAML", hint: "Y", act: .Show(.Yaml) }) }
                     all.push(Hit { label: "Copy its name", hint: "⌘C", act: .Copy })
                 }
                 for d in deeds(k) {
                     if s.marks.len() > 1 { if d.is_bulk() { all.push(Hit { label: "${d.label()} ${s.marks.len()} ${lower(plural(k.kind))}", hint: d.key_hint(), act: .Ask(d) }) } }
                     else { all.push(Hit { label: "${d.label()} $name", hint: d.key_hint(), act: .Ask(d) }) }
+                }
+                // Every link in the open panel, for the keyboard.
+                if s.open {
+                    for p in s.details.parts { for f in p.facts { if f.act is .Some(m) {
+                        let label = match m {
+                            .Jump(r) => "Go to ${r.kind} ${r.name}"
+                            .Forward(res, _, port) => "Open port $port of $res"
+                            .Browse(url) => "Open $url"
+                            .Chart(c, version) => "${if k.resource == "charts" { "Install" } else { "Upgrade to" }} $version of $c"
+                            .Rollback(rev) => "Roll back to revision $rev"
+                            .LogOf(c) => "Show the log of $c"
+                            _ => continue
+                        }
+                        all.push(Hit { label, hint: "", act: m.clone() })
+                    } } }
+                    for n in s.kin { for r in n.rows { all.push(Hit { label: "Go to ${n.kind} ${r.name}", hint: "", act: .Jump(Ref { kind: n.kind.clone(), ns: r.ns.clone(), name: r.name.clone() }) }) } }
                 }
             }
         }
@@ -990,6 +1045,7 @@ priv fn App.find(mut s: App) {
                 all.push(Hit { label: plural(s.kinds[i].kind), hint, act: .Kind(i) })
             }
             all.push(Hit { label: Deed.Terminal.label(), hint: "⌘T", act: .Ask(.Terminal) })
+            for d in [Deed.AddRepo, Deed.UpdateRepos] { all.push(Hit { label: d.label(), hint: "Helm", act: .Ask(d) }) }
             for i in 0..CREATE.len() { all.push(Hit { label: Deed.Create(i).label(), hint: "New", act: .Ask(.Create(i)) }) }
             all.push(Hit { label: "Switch cluster", hint: "⌘O", act: .OpenPal(.Contexts) })
             all.push(Hit { label: if s.unlocked { "Lock changes" } else { "Unlock changes" }, hint: "Security", act: if s.unlocked { .Lock } else { .Ask(.Unlock) } })
@@ -1150,7 +1206,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
             if s.selected_at() is .Some(_) { s.focus = .Clear; s.reopen() }
         }
         .Back => {
-            if !(s.ask is .None) { s.ask = .None }
+            if !(s.ask is .None) { s.ask = .None; s.want_chart = "" }
             else if !(s.pal is .Closed) { s.pal = .Closed; s.focus = .Clear }
             else if s.open { s.close_drawer() }
             else if s.marks.len() > 0 && !s.at_home() { s.marks.clear() }
@@ -1172,7 +1228,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
         .LogOf(c) => if s.selected() is .Some(i) { let k = s.current_kind(); let (ns, name) = (s.rows[i].ns.clone(), s.rows[i].name.clone()); s.open_logs(k, ns, name, c) }
         .Dock(m) => s.dock_do(move m)
         .Jump(r) => {
-            let .Some(k) = s.kinds.find_index({ k => k.kind == r.kind && k.group != "local" }) else { s.say("This cluster has no list of ${r.kind} objects", true); return }
+            let .Some(k) = s.kinds.find_index({ k => k.kind == r.kind && !k.is_own() }) else { s.say("This cluster has no list of ${r.kind} objects", true); return }
             if s.kinds[k].namespaced && !s.ns.is_empty() && !r.ns.is_empty() && s.ns != r.ns { s.ns = r.ns.clone() }
             s.update(.Kind(k))
             s.goal = .Some(move r)
@@ -1182,6 +1238,14 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.entry = ""
             s.update(.Ask(.Forward))
         }
+        .Chart(c, version) => {
+            s.want_chart = move c; s.want_version = move version
+            if s.current_kind().resource != "charts" { s.update(.Ask(.Upgrade)); return }
+            let f = s.want_chart.split("/")
+            s.entry = f[f.len() - 1].clone()
+            s.update(.Ask(.Install))
+        }
+        .Rollback(rev) => { s.want_rev = move rev; s.update(.Ask(.Rollback)) }
         .Browse(url) => s.open_url = move url
         .Entry(t) => s.entry = move t
         .Reveal => { s.reveal = !s.reveal; if s.tab is .Yaml { s.show_yaml() } else { s.ask_details() } }
@@ -1211,7 +1275,14 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.focus = .Clear
             s.after = .None
             if a is .Unlock { s.ask = a; return }
-            if !(a is .Terminal | .Create(_) | .Forward) {
+            if a is .AddRepo { s.entry = "" }
+            if a is .Install && s.want_chart != (if s.selected() is .Some(i) { s.rows[i].name.clone() } else { "" }) {
+                // From the menu: the version that the list shows.
+                let .Some(i) = s.selected() else { return }
+                s.update(.Chart(s.rows[i].name.clone(), named(s.cols, s.rows[i].cells, "Version")))
+                return
+            }
+            if !(a is .Terminal | .Create(_) | .Forward | .Rollback | .AddRepo | .UpdateRepos) {
                 let aims = s.aims()
                 if aims.len() == 0 || deeds(s.current_kind()).find_index({ d => d == a }) is .None { return }
                 if aims.len() > 1 && !a.is_bulk() { s.say("${a.label()} works on one object at a time", true); return }
@@ -1220,8 +1291,9 @@ pub fn App.update(mut s: App, move msg: Msg) {
                 s.replicas = want.to_i64()
             }
             if a.is_safe() { s.perform(a); return }
-            if !s.unlocked { s.ask = .Unlock; s.after = a; return }
+            if !s.unlocked && !a.is_local() { s.ask = .Unlock; s.after = a; return }
             s.ask = a
+            if a is .Forward | .Install | .AddRepo { s.focus = .Entry }
             if a.is_quick() { s.update(.Yes) }
         }
         .Replicas(d) => s.replicas = std.num.max(s.replicas + d, 0)
@@ -1254,7 +1326,7 @@ priv fn App.perform(mut s: App, d: Deed) {
         }
         .Forward => {
             let local = std.num.parse_u64(s.entry.trim()) ?? 0
-            if (!s.entry.trim().is_empty() && local == 0) || local > 65535 { s.say("\"${s.entry}\" isn't a port. Use a number up to 65535, or leave it empty.", true); s.ask = .Forward; return }
+            if (!s.entry.trim().is_empty() && local == 0) || local > 65535 { s.say("\"${s.entry}\" isn't a port. Use a number up to 65535, or leave it empty.", true); s.ask = .Forward; s.focus = .Entry; return }
             let f = s.want_forward.clone()
             f.id = s.id()
             s.out.push(.Forward { id: f.id, ns: f.ns.clone(), res: f.res.clone(), port: f.port, local })
@@ -1264,6 +1336,7 @@ priv fn App.perform(mut s: App, d: Deed) {
         }
         _ => ()
     }
+    if s.perform_helm(d) { return }
     let aims = s.aims()
     if aims.len() == 0 { return }
     if d is .Visit | .Stop {
@@ -1281,6 +1354,15 @@ priv fn App.perform(mut s: App, d: Deed) {
         .Restart => s.run(["rollout", "restart"], [], "Restarting...")
         .Undo => s.run(["rollout", "undo"], [], "Rolling back...")
         .Scale => s.run(["scale", "--replicas=${s.replicas}"], [], "Scaling to ${s.replicas}...")
+        .Suspend if k.group == "keda.sh" => s.run(["annotate", "--overwrite"], ["autoscaling.keda.sh/paused=true"], "Suspending...")
+        .Resume if k.group == "keda.sh" => s.run(["annotate", "--overwrite"], ["autoscaling.keda.sh/paused-"], "Resuming...")
+        .Refresh => s.run(["annotate", "--overwrite"], ["argocd.argoproj.io/refresh=normal"], "Refreshing...")
+        .Sync if k.is_flux() => s.run(["annotate", "--overwrite"], ["reconcile.fluxcd.io/requestedAt=${s.wall}"], "Syncing...")
+        .Sync if k.group == "external-secrets.io" => s.run(["annotate", "--overwrite"], ["force-sync=${s.wall}"], "Syncing...")
+        // An empty strategy applies the revision that the application itself names.
+        .Sync => s.run(["patch"], ["--type=merge", "--patch={\"operation\":{\"initiatedBy\":{\"username\":\"bloodlens\"},\"sync\":{\"syncStrategy\":{\"hook\":{}}}}}"], "Syncing...")
+        .Promote => s.run(["patch"], ["--subresource=status", "--type=merge", "--patch={\"status\":{\"pauseConditions\":null}}"], "Promoting...")
+        .Abort => s.run(["patch"], ["--subresource=status", "--type=merge", "--patch={\"status\":{\"abort\":true}}"], "Aborting...")
         .Suspend => s.run(["patch"], ["--type=merge", "--patch={\"spec\":{\"suspend\":true}}"], "Suspending...")
         .Resume => s.run(["patch"], ["--type=merge", "--patch={\"spec\":{\"suspend\":false}}"], "Resuming...")
         .Cordon => s.run(["cordon"], [], "Cordoning...")

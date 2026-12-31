@@ -442,20 +442,30 @@ pub fn plural(k: str) -> str {
 }
 
 fn topbar(s: App, mut v: ui.View<Msg>, w: f32) {
+    let title = if s.over { "Overview" } else { plural(s.kinds[s.kind].kind) }
+    let n = if s.over { "" } else if s.shown.len() == s.rows.len() { "${s.rows.len()}" } else { "${s.shown.len()} of ${s.rows.len()}" }
+    let mid = font(12.5, ui.FACE_MEDIUM)
+    let ns = if s.ns.is_empty() { "All namespaces" } else { cut(mut v, s.ns, 160.0, mid) }
+    let marks = if s.marks.len() == 0 { "" } else { "${s.marks.len()} marked" }
+    // The edges, two tools, the icon and the gaps. The filter gets what the rest leaves.
+    let left = w - 156.0 - v.measure_text(n, font(12.5, ui.FACE_TABULAR_MONO))
+    if s.over || s.kinds[s.kind].namespaced { left -= v.measure_text(ns, mid) + 48.0 }
+    if !marks.is_empty() { left -= v.measure_text(marks, mid) + 48.0 }
+    title = cut(mut v, title, std.num.max(left, 60.0), font(15.0, ui.FACE_SEMIBOLD))
+    left -= v.measure_text(title, font(15.0, ui.FACE_SEMIBOLD))
     v.row("top", ui.Box { h: .Fixed(TOP_H - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
         icon(mut v, "i", if s.over { "chart.pie" } else { s.kinds[s.kind].icon() }, 14.0, accent())
-        v.text("t", if s.over { "Overview" } else { plural(s.kinds[s.kind].kind) }, text_style(mut v, ink(), 15.0, ui.FACE_SEMIBOLD))
+        v.text("t", title, text_style(mut v, ink(), 15.0, ui.FACE_SEMIBOLD))
         v.describe_heading()
         if !s.over {
-            let n = if s.shown.len() == s.rows.len() { "${s.rows.len()}" } else { "${s.shown.len()} of ${s.rows.len()}" }
             v.text("n", n, text_style(mut v, muted(), 12.5, ui.FACE_TABULAR_MONO))
         }
         v.spacer("s", .Fill, .Hug)
-        if !s.over && w > 480.0 { let spec = search(mut v, std.num.min(w * 0.25, 220.0)); v.field("filter", "Filter  /", s.filter, spec, { move t => Msg.Filter(move t) }) }
+        if !s.over && left > 70.0 { let spec = search(mut v, std.num.min(left, 220.0)); v.field("filter", "Filter  /", s.filter, spec, { move t => Msg.Filter(move t) }) }
         if s.over || s.kinds[s.kind].namespaced {
-            chip(mut v, "ns", "square.3.layers.3d", if s.ns.is_empty() { "All namespaces" } else { cut(mut v, s.ns, 160.0, font(12.5, ui.FACE_MEDIUM)) }, false, .OpenPal(.Namespaces))
+            chip(mut v, "ns", "square.3.layers.3d", ns, false, .OpenPal(.Namespaces))
         }
-        if s.marks.len() > 0 { chip(mut v, "do", "checkmark.square", "${s.marks.len()} marked", true, .OpenPal(.Actions)) }
+        if s.marks.len() > 0 { chip(mut v, "do", "checkmark.square", marks, true, .OpenPal(.Actions)) }
         tool(mut v, "term", "terminal", "Terminal  ⌘T", soft(), .Ask(.Terminal))
         tool(mut v, "go", "command", "Go to anything  ⌘K", soft(), .OpenPal(.All))
     }
@@ -703,12 +713,13 @@ fn drawer(s: App, mut v: ui.View<Msg>, w: f32) {
         }
         v.row("tabs", ui.Box { h: .Fixed(43.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             tab(s, mut v, "o", "info.circle", "Overview", .Overview)
-            tab(s, mut v, "y", "curlybraces", "YAML", .Yaml)
+            if k.resource != "charts" { tab(s, mut v, "y", "curlybraces", "YAML", .Yaml) }
+            if k.group == "helm" && k.resource == "releases" { tab(s, mut v, "v", "slider.horizontal.3", "Values", .Values) }
             v.spacer("s", .Fill, .Hug)
-            if k.resource == "secrets" { chip(mut v, "r", if s.reveal { "eye.slash" } else { "eye" }, if s.reveal { "Hide values" } else { "Show values" }, false, .Reveal) }
+            if k.resource == "secrets" || (k.group == "helm" && s.tab is .Yaml) { chip(mut v, "r", if s.reveal { "eye.slash" } else { "eye" }, if s.reveal { "Hide values" } else { "Show values" }, false, .Reveal) }
         }
         hair(mut v, "h")
-        match s.tab { .Overview => overview(s, mut v, i, w), .Yaml => text_pane(s, mut v) }
+        match s.tab { .Overview => overview(s, mut v, i, w), _ => text_pane(s, mut v) }
     }
 }
 
@@ -741,6 +752,7 @@ fn overview(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
         for n in 0..s.kin.len() { kin(s, mut v, n, room) }
         for n in 0..s.details.parts.len() { v.col_at("part", n, ui.Box { gap: 4.0 }) { mut v => part(mut v, s.details.parts[n], room) } }
         if s.cert.facts.len() > 0 { v.col("cert", ui.Box { gap: 4.0 }) { mut v => part(mut v, s.cert, room) } }
+        if s.kinds[s.kind].is_own() { return }
         section(mut v, "eh", "Events")
         if s.events.len() == 0 { v.text("none", "No recent events", name) }
         for e in 0..s.events.len() {
@@ -771,7 +783,7 @@ fn part(mut v: ui.View<Msg>, p: Part, w: f32) {
     let dim = text_style(mut v, muted(), 12.5, ui.FACE_REGULAR)
     for n in 0..p.facts.len() {
         let f: view Fact = p.facts[n]
-        let color = if f.act is .Some(_) { accent() } else if f.tone is .None { ink() } else { tone_color(f.tone) }
+        let color = if f.act is .Some(_) && !(f.tone is .Bad | .Busy) { accent() } else if f.tone is .None { ink() } else { tone_color(f.tone) }
         let val = v.style(ui.Style { color: .Some(color), font: kf })
         let key = cut(mut v, f.key, kw - 6.0, kf)
         let line = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if f.act is .Some(_) { tint(0.07) } else { ui.Color.clear() }), radius: 5.0 })
@@ -955,7 +967,7 @@ fn ask(s: App, mut v: ui.View<Msg>) {
     let aims = s.aims()
     let what = if aims.len() == 0 { "" } else if aims.len() > 1 { "${aims.len()} ${lower(plural(s.kinds[s.kind].kind))}" } else { "${s.kinds[s.kind].kind} ${s.rows[aims[0]].name}" }
     let grave = s.ask is .Delete | .Kill | .Drain
-    let title = if s.ask is .Unlock { "Allow changes?" } else if s.ask is .Forward { "Open port ${s.want_forward.port} of ${s.want_forward.res}" } else { "${s.ask.label()} $what${if s.ask is .Scale { "" } else { "?" }}" }
+    let title = if s.ask is .Unlock { "Allow changes?" } else if s.ask is .Forward { "Open port ${s.want_forward.port} of ${s.want_forward.res}" } else if s.ask is .Install { "Install ${s.want_chart} ${s.want_version}" } else if s.ask is .Rollback { "Roll back to revision ${s.want_rev}?" } else if s.ask.is_local() { s.ask.label() } else { "${s.ask.label()} $what${if s.ask is .Scale { "" } else { "?" }}" }
     let yes = if s.ask is .Unlock { "Unlock" } else if s.ask is .Scale { "Scale to ${s.replicas}" } else if s.ask is .NodeShell { "Open shell" } else { "${s.ask.label()}${if grave { "  ⌘↩" } else { "" }}" }
     scrim(mut v, "ask", std.num.max(s.h * 0.24, 40.0)) { mut v =>
         // These take a chord, so a stray Enter can't do them.
@@ -971,7 +983,7 @@ fn ask(s: App, mut v: ui.View<Msg>) {
                 if aims.len() > 6 { few.push("and ${aims.len() - 6} more") }
                 v.text("l", std.text.join(few, "\n"), text_style(mut v, ink(), 12.5, ui.FACE_REGULAR))
             }
-            v.text("w", "Cluster: ${s.at.name}", text_style(mut v, tone_color(.Busy), 12.5, ui.FACE_MEDIUM))
+            if !s.ask.is_local() { v.text("w", "Cluster: ${s.at.name}", text_style(mut v, tone_color(.Busy), 12.5, ui.FACE_MEDIUM)) }
             v.row("r", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 if s.ask is .Scale {
                     pill(mut v, "less", "−", false, .Replicas(-1)); v.describe_label("One pod fewer")
@@ -979,9 +991,9 @@ fn ask(s: App, mut v: ui.View<Msg>) {
                     pill(mut v, "more", "+", false, .Replicas(1)); v.describe_label("One pod more")
                 }
                 v.spacer("s", .Fill, .Hug)
-                if s.ask is .Forward {
-                    let spec = search(mut v, 230.0)
-                    v.field("entry", "Port on this Mac, or any", s.entry, spec, { move t => Msg.Entry(move t) })
+                if s.ask is .Forward | .Install | .AddRepo {
+                    let spec = search(mut v, if s.ask is .AddRepo { 330.0 } else { 230.0 })
+                    v.field("entry", if s.ask is .Forward { "Port on this Mac, or any" } else if s.ask is .Install { "Name, or namespace/name" } else { "Name and address" }, s.entry, spec, { move t => Msg.Entry(move t) })
                     v.on_key(.Enter, ui.Mods {}, .Yes)
                 }
                 pill(mut v, "no", "Cancel", false, .Back)

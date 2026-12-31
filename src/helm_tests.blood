@@ -1,0 +1,90 @@
+namespace bloodlens
+
+fn on_page(resource: str, body: str, shape: Shape) -> App {
+    let s = ready()
+    s.update(.Kind(s.kinds.find_index({ k => k.resource == resource }) ?? 0))
+    s.apply(.Page { id: s.table, page: parse_helm(shape, body) catch { std.json.Bad { .. } => Page {} }, first: true, last: true })
+    s
+}
+
+/// What `helm search repo` prints without `--versions`.
+const NEWEST: str = r#"[{"name":"acme/my-web","version":"2.0.0","app_version":"10","description":""}]"#
+const RELEASES: str = r#"[{"name":"web","namespace":"shop","revision":"3","updated":"2027-01-01 03:48:31.945094 +0800 +08","status":"deployed","chart":"my-web-1.2.3-rc1","app_version":"9"}]"#
+const CHARTS: str = r#"[{"name":"acme/my-web","version":"2.0.0","app_version":"10","description":""},{"name":"acme/other","version":"1.0.0","app_version":"","description":"like my-web"},{"name":"acme/my-web","version":"1.2.3-rc1","app_version":"9","description":""}]"#
+
+fn helm_args(s: App) -> str { for c in s.out { if c is .Helm { args, .. } { return std.text.join(args, " ") } }; "" }
+
+test "a chart's name and version part at the version" {
+    assert split_chart("my-web-1.2.3-rc1") == ("my-web", "1.2.3-rc1") && split_chart("k8s-2-v1.0.0") == ("k8s-2", "v1.0.0") && split_chart("odd") == ("odd", "")
+}
+
+test "a release upgrades only to its own chart, with its own values, and only when unlocked" {
+    let s = on_page("releases", RELEASES, .Releases)
+    s.update(.Move(0)); s.update(.Open)
+    s.apply(.Page { id: s.vers_id, page: parse_helm(.Charts, CHARTS) catch { std.json.Bad { .. } => Page {} }, first: true, last: true })
+    let p = s.details.parts[0].clone()
+    assert p.title == "Upgrade to" && p.facts.len() == 2 && p.facts[1].key.contains("installed")
+    s.out.clear()
+    if p.facts[0].act is .Some(m) { s.update(m.clone()) }
+    assert s.ask is .Unlock && s.out.len() == 0
+    s.update(.Yes)
+    assert helm_args(s) == "get values web --namespace=shop -o yaml"
+    s.apply(.Ran { id: s.docks[0].busy, ok: true, out: "null\n" })
+    assert s.docks[0].ed.text().starts_with("# This release has no values")
+    s.out.clear()
+    s.update(.Dock(.Save))
+    assert helm_args(s) == "upgrade web acme/my-web --version=2.0.0 --namespace=shop --reset-values --values=-"
+}
+
+test "a chart that was not upgraded to after all is forgotten" {
+    let s = on_page("releases", RELEASES, .Releases)
+    s.update(.Move(0)); s.update(.Open)
+    s.update(.Chart("acme/my-web", "2.0.0")); s.update(.Back)
+    s.unlocked = true
+    s.update(.Ask(.Upgrade))
+    assert s.docks.len() == 0 && s.pal is .Actions
+}
+
+test "rolling back and removing a release go through helm" {
+    let s = on_page("releases", RELEASES, .Releases)
+    s.unlocked = true
+    s.update(.Move(0)); s.update(.Open)
+    s.out.clear()
+    s.update(.Rollback("2")); s.update(.Yes)
+    assert helm_args(s) == "rollback web 2 --namespace=shop"
+    s.out.clear()
+    s.update(.Ask(.Delete)); s.update(.Yes)
+    assert helm_args(s) == "uninstall web --namespace=shop"
+}
+
+test "a chart installs under a checked name" {
+    let s = on_page("charts", NEWEST, .Charts)
+    s.unlocked = true
+    s.update(.Move(0))
+    s.update(.Ask(.Install))
+    assert s.ask is .Install && s.entry == "my-web" && s.want_version == "2.0.0"
+    s.update(.Entry("--post-renderer=x")); s.update(.Yes)
+    assert s.docks.len() == 0 && s.ask is .Install
+    s.update(.Entry("shop/web2")); s.out.clear(); s.update(.Yes)
+    assert helm_args(s) == "show values acme/my-web --version=2.0.0" && s.docks.len() == 1
+    s.update(.Ask(.AddRepo)); s.update(.Entry("x file:///etc")); s.out.clear(); s.update(.Yes)
+    assert s.out.len() == 0 && s.ask is .AddRepo
+}
+
+test "a manifest gives its objects, and hides its secrets" {
+    let text = "---\n# Source: a\nkind: Secret\nmetadata:\n  labels:\n    name: no\n  name: \"pw\"\ndata:\n  p: aHVudGVy\n---\nkind: Service\nmetadata:\n  name: web\n  namespace: other\nspec:\n  name: no\n"
+    let all = parse_manifest(text, "shop")
+    assert all == [Ref { kind: "Secret", ns: "shop", name: "pw" }, Ref { kind: "Service", ns: "other", name: "web" }]
+    let hidden = mask_manifest(text)
+    assert !hidden.contains("aHVudGVy") && hidden.contains("kind: Service") && parse_manifest(hidden, "shop").len() == 2
+}
+
+test "GitOps kinds have their own section, words and actions" {
+    assert section_of("kustomize.toolkit.fluxcd.io") is .GitOps && section_of("keda.sh") is .Autoscaling && section_of("example.com") is .Custom
+    let app = Kind { group: "argoproj.io", version: "v1alpha1", resource: "applications", kind: "Application", namespaced: true, section: .GitOps }
+    assert deeds(app)[0] is .Sync && deeds(app)[1] is .Refresh
+    let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Sync Status", wide: false }, Col { name: "Health Status", wide: false }]
+    assert health(cols, ["a", "OutOfSync", "Healthy"]) is .Busy && health(cols, ["a", "Synced", "Degraded"]) is .Bad && health(cols, ["a", "Synced", "Healthy"]) is .Ok
+    let flux: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Ready", wide: false }, Col { name: "Status", wide: false }]
+    assert health(flux, ["a", "False", "waiting"]) is .Bad && health(flux, ["a", "True", "Applied revision: main"]) is .Ok
+}

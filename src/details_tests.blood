@@ -34,7 +34,7 @@ test "a secret's values stay hidden until asked for" {
 test "GitOps objects lead to what they deployed" {
     let k = Kind { group: "argoproj.io", version: "v1alpha1", resource: "applications", kind: "Application", namespaced: true, section: .Custom }
     let argo = parse_details(r#"{"metadata":{"name":"a","namespace":"argocd"},"status":{"resources":[{"group":"apps","kind":"Deployment","namespace":"shop","name":"web","health":{"status":"Degraded"}}]}}"#, k, false)
-    assert argo.parts[0].facts[0].value == "web" && argo.parts[0].facts[0].tone is .Bad
+    assert argo.parts[0].facts[0].value == "web, Degraded" && argo.parts[0].facts[0].tone is .Bad
     if argo.parts[0].facts[0].act is .Some(.Jump(r)) { assert r.ns == "shop" } else { assert false }
     let flux = parse_details(r#"{"metadata":{"name":"a","namespace":"flux"},"status":{"inventory":{"entries":[{"id":"shop_web_apps_Deployment","v":"v1"}]}}}"#, k, false)
     assert flux.parts[0].facts[0].key == "Deployment" && flux.parts[0].facts[0].value == "web"

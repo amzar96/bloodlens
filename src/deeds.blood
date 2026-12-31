@@ -14,6 +14,13 @@ pub enum Deed {
     Forward
     /// Of a port forward: open it in the browser, or end it.
     Visit, Stop
+    /// Of a Helm release or chart. The first two open an editor with the values.
+    Upgrade, Install, Rollback
+    AddRepo, UpdateRepos
+    /// Of GitOps tools and operators: look again now, or apply now.
+    Refresh, Sync
+    /// Of an Argo rollout: go on with it, or go back.
+    Promote, Abort
     /// Opens a terminal for this cluster.
     Terminal
     /// Writes a new object, from a place in `CREATE`.
@@ -59,6 +66,7 @@ pub fn create_args(i: u64, ns: str) -> Vec<str> {
 pub fn deeds(k: Kind) -> Vec<Deed> {
     let out: Vec<Deed> = []
     if k.group == "local" { return [.Visit, .Stop] }
+    if k.group == "helm" { return if k.resource == "releases" { [.Upgrade, .Delete] } else { [.Install, .AddRepo, .UpdateRepos] } }
     let core = k.group.is_empty()
     // The panel shows the first four as buttons.
     let first: Vec<Deed> = []
@@ -69,11 +77,18 @@ pub fn deeds(k: Kind) -> Vec<Deed> {
     if k.can_restart() { first.push(.Restart); rest.push(.Undo) }
     if k.group == "batch" && k.resource == "cronjobs" { first.push(.Trigger) }
     if k.group == "batch" { rest.push(.Suspend); rest.push(.Resume) }
+    if k.group == "argoproj.io" && k.resource == "applications" { first.push(.Sync); first.push(.Refresh) }
+    if k.group == "argoproj.io" && k.resource == "rollouts" { first.push(.Promote); first.push(.Abort) }
+    if k.is_flux() { first.push(.Sync); rest.push(.Suspend); rest.push(.Resume) }
+    if k.group == "external-secrets.io" && k.resource.ends_with("externalsecrets") { first.push(.Sync) }
+    if k.group == "keda.sh" { rest.push(.Suspend); rest.push(.Resume) }
     for d in first { out.push(d) }
     out.push(.Edit); out.push(.Delete)
     for d in rest { out.push(d) }
     out
 }
+
+pub fn Kind.is_flux(k: Kind) -> bool { k.group.ends_with(".toolkit.fluxcd.io") }
 
 pub fn Deed.label(d: Deed) -> str {
     match d {
@@ -84,6 +99,9 @@ pub fn Deed.label(d: Deed) -> str {
         .Cordon => "Cordon", .Uncordon => "Uncordon", .Drain => "Drain", .NodeShell => "Open a shell on"
         .Trigger => "Run now", .Suspend => "Suspend", .Resume => "Resume"
         .Forward => "Open port", .Visit => "Open in the browser", .Stop => "Stop"
+        .Upgrade => "Upgrade or change", .Install => "Install", .Rollback => "Roll back"
+        .AddRepo => "Add a chart repository", .UpdateRepos => "Update chart repositories"
+        .Refresh => "Refresh", .Sync => "Sync", .Promote => "Promote", .Abort => "Abort"
         .Terminal => "Open a terminal for this cluster"
         .Create(i) => "Create ${CREATE[i].0}"
     }
@@ -97,6 +115,9 @@ pub fn Deed.icon(d: Deed) -> str {
         .Cordon => "pause.circle", .Uncordon => "play.circle", .Drain => "arrow.down.to.line"
         .Trigger => "play", .Suspend => "pause", .Resume => "playpause"
         .Forward => "arrow.left.arrow.right", .Visit => "safari", .Stop => "xmark.circle"
+        .Upgrade => "arrow.up.circle", .Install => "square.and.arrow.down", .Rollback => "arrow.uturn.backward"
+        .AddRepo => "plus", .UpdateRepos | .Refresh => "arrow.clockwise", .Sync => "arrow.triangle.2.circlepath"
+        .Promote => "forward", .Abort => "backward"
         .Create(_) => "plus"
         _ => "lock.open"
     }
@@ -105,13 +126,16 @@ pub fn Deed.icon(d: Deed) -> str {
 pub fn Deed.key_hint(d: Deed) -> str { match d { .Shell => "S", .Edit => "E", .Delete => "⌘⌫", _ => "" } }
 
 /// Opening an editor or a terminal changes nothing by itself, so it needs no second yes.
-pub fn Deed.is_quick(d: Deed) -> bool { d is .Edit | .Shell | .Attach | .Terminal | .Create(_) | .Uncordon | .Resume }
+pub fn Deed.is_quick(d: Deed) -> bool { d is .Edit | .Shell | .Attach | .Terminal | .Create(_) | .Uncordon | .Resume | .Upgrade | .Refresh | .UpdateRepos }
 
 /// Changes nothing in the cluster, so the lock doesn't matter.
 pub fn Deed.is_safe(d: Deed) -> bool { d is .Visit | .Stop }
 
+/// Changes only this Mac's own Helm settings.
+pub fn Deed.is_local(d: Deed) -> bool { d is .AddRepo | .UpdateRepos }
+
 /// Whether several objects can take it at once.
-pub fn Deed.is_bulk(d: Deed) -> bool { d is .Delete | .Kill | .Restart | .Undo | .Cordon | .Uncordon | .Suspend | .Resume | .Trigger }
+pub fn Deed.is_bulk(d: Deed) -> bool { d is .Delete | .Kill | .Restart | .Undo | .Cordon | .Uncordon | .Suspend | .Resume | .Trigger | .Refresh | .Sync | .Promote | .Abort }
 
 pub fn Deed.explain(d: Deed) -> str {
     match d {
@@ -126,6 +150,12 @@ pub fn Deed.explain(d: Deed) -> str {
         .Debug => "This adds a temporary busybox container to the pod. It stays listed in the pod until the pod is replaced."
         .Trigger => "This starts one job now. The schedule stays as it is."
         .Forward => "It opens on this Mac only, and closes when you lock changes, leave the cluster or quit."
+        .Rollback => "Helm installs that revision again, as a new one."
+        .Install => "The next step shows the chart's values. Nothing is installed before you save them."
+        .AddRepo => "Helm on this Mac will offer the charts of this address. Only add ones you trust: a chart can create anything you can."
+        .Sync => "The cluster is brought in line with its source now."
+        .Promote => "The rollout goes on to its next step without waiting."
+        .Abort => "The rollout stops, and all traffic goes back to the stable version."
         .Suspend => "Nothing new starts until you resume it."
         _ => "Set how many pods should run."
     }

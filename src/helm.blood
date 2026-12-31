@@ -1,0 +1,228 @@
+/// Helm: releases, their history and versions, and the charts of the repositories on this Mac. The
+/// work is done by the `helm` command, so its own rules and files apply.
+namespace bloodlens
+
+/// Starts the page of releases or charts.
+fn App.load_helm(mut s: App) {
+    s.table = s.id()
+    s.helm_busy = false
+    s.list_helm()
+    if s.kinds[s.kind].resource != "releases" { return }
+    // Helm keeps each revision in a Secret, so a change there means a new list.
+    s.helm_watch = s.id()
+    let base = if s.ns.is_empty() { "/api/v1/secrets" } else { "/api/v1/namespaces/${url_escape(s.ns)}/secrets" }
+    s.out.push(.Watch { id: s.helm_watch, path: "$base?labelSelector=owner%3Dhelm" })
+}
+
+/// Asks for the list, or remembers to ask again once the answer on its way is here.
+fn App.list_helm(mut s: App) {
+    if s.helm_busy { s.helm_again = true; return }
+    s.helm_busy = true
+    s.helm_again = false
+    if s.kinds[s.kind].resource == "charts" { s.out.push(.Helm { id: s.table, args: ["search", "repo", "-o", "json"], input: "", shape: .Charts }); return }
+    // Helm 3 needs `--all` for every state and helm 4 refuses it. Both know these.
+    let args: Vec<str> = ["list", "--deployed", "--failed", "--pending", "--uninstalling", "--uninstalled", "--max=0", "-o", "json"]
+    args.push(if s.ns.is_empty() { "--all-namespaces" } else { "--namespace=${s.ns}" })
+    s.out.push(.Helm { id: s.table, args, input: "", shape: .Releases })
+}
+
+const NO_NUMBER: u64 = 1_000_000_000_000
+
+/// `prometheus-31.3.4` as its name and version. Both may hold dashes.
+pub fn split_chart(c: str) -> (str, str) {
+    let f = c.split("-")
+    for i in 1..f.len() {
+        let v = f[i].split(".")
+        if v.len() < 3 || (std.num.parse_u64(v[0].replace("v", "")) ?? NO_NUMBER) == NO_NUMBER { continue }
+        let name = f.clone()
+        name.truncate(i)
+        f.drop_front(i)
+        return (std.text.join(name, "-"), std.text.join(f, "-"))
+    }
+    (c.clone(), "")
+}
+
+/// Asks for all that the panel shows about a release or a chart.
+fn App.ask_helm(mut s: App) {
+    let .Some(i) = s.selected() else { return }
+    let name = s.rows[i].name.clone()
+    s.vers_id = s.id()
+    let find = if s.kinds[s.kind].resource == "charts" { name.clone() } else { "/${split_chart(named(s.cols, s.rows[i].cells, "Chart")).0}" }
+    s.out.push(.Helm { id: s.vers_id, args: ["search", "repo", find, "--versions", "-o", "json"], input: "", shape: .Charts })
+    if s.kinds[s.kind].resource == "charts" { return }
+    let ns = "--namespace=${s.rows[i].ns}"
+    s.hist_id = s.id(); s.man_id = s.id()
+    s.out.push(.Helm { id: s.hist_id, args: ["history", name.clone(), ns.clone(), "-o", "json"], input: "", shape: .History })
+    s.out.push(.Helm { id: s.man_id, args: ["get", "manifest", name, ns], input: "", shape: .Text })
+}
+
+/// Versions to show of each chart, the newest first.
+const VERSIONS_SHOWN: u64 = 12
+
+/// A list that belongs to the panel. False when it doesn't.
+fn App.helm_page(mut s: App, id: u64, page: Page) -> bool {
+    if id == 0 { return false }
+    let .Some(i) = s.selected() else { return id == s.vers_id || id == s.hist_id }
+    if id == s.vers_id {
+        let charts = s.kinds[s.kind].resource == "charts"
+        let (want, now) = if charts { (s.rows[i].name.clone(), "") } else { split_chart(named(s.cols, s.rows[i].cells, "Chart")) }
+        let p = Part { title: if charts { "Install" } else { "Upgrade to" } }
+        let last = ""
+        let n: u64 = 0
+        for r in page.rows {
+            // The search also matches descriptions. Only the same chart will do.
+            if !(if charts { r.name == want } else { r.name.ends_with("/$want") }) { continue }
+            if r.name != last { last = r.name.clone(); n = 0 }
+            let version = named(page.cols, r.cells, "Version")
+            n += 1
+            // Always the installed version too: that is how to change only the values.
+            if n > VERSIONS_SHOWN && version != now { continue }
+            let app = named(page.cols, r.cells, "App version")
+            p.facts.push(Fact { key: "$version${if version == now { ", installed" } else { "" }}", value: "${r.name}${if app.is_empty() { "" } else { "  (app $app)" }}", act: .Some(.Chart(r.name.clone(), version)) })
+        }
+        if p.facts.len() == 0 { p.facts.push(Fact { key: want, value: "None of your chart repositories has this chart" }) }
+        s.put_part(move p)
+        return true
+    }
+    if id == s.hist_id {
+        let p = Part { title: "History" }
+        let n = page.rows.len()
+        for at in 0..n {
+            let r: view Row = page.rows[n - 1 - at]
+            let rev = named(page.cols, r.cells, "Revision")
+            let state = named(page.cols, r.cells, "Status")
+            let text = "${named(page.cols, r.cells, "Chart")}, $state, ${age(r.created, s.wall)} ago. ${named(page.cols, r.cells, "Description")}"
+            p.facts.push(Fact { key: if at == 0 { "Revision $rev, now" } else { "Roll back to $rev" }, value: clean_line(text), tone: if at == 0 { tone_of(state) } else { .None }, act: if at == 0 { .None } else { .Some(.Rollback(rev)) } })
+        }
+        s.put_part(move p)
+        return true
+    }
+    false
+}
+
+/// Puts a part of a release's panel in its place, whatever order the answers come in.
+priv fn App.put_part(mut s: App, move p: Part) {
+    let title = p.title.clone()
+    s.details.parts.retain({ x => x.title != title })
+    s.details.parts.push(move p)
+    s.details.parts.sort_by({ a, b => part_rank(a.title).cmp(part_rank(b.title)) })
+}
+
+priv fn part_rank(t: str) -> u64 { if t == "History" { 0 } else if t == "Installed objects" { 1 } else { 2 } }
+
+/// Text from helm that the panel waits for.
+fn App.helm_text(mut s: App, id: u64, ok: bool, out: str) -> bool {
+    if id == 0 { return false }
+    if id == s.text_id {
+        s.text_loading = false
+        if !ok { s.text_error = out.clone(); return true }
+        s.raw = if s.tab is .Values && out.trim() == "null" { "# This release uses the chart's own values.\n" } else { out.clone() }
+        s.show_yaml()
+        return true
+    }
+    if id != s.man_id { return false }
+    if s.selected() is .Some(i) {
+        let p = Part { title: "Installed objects" }
+        for r in parse_manifest(out, s.rows[i].ns) { p.facts.push(Fact { key: r.kind.clone(), value: r.name.clone(), act: .Some(.Jump(r.clone())) }) }
+        if p.facts.len() > 0 { s.put_part(move p) }
+    }
+    true
+}
+
+/// The objects that a manifest creates.
+pub fn parse_manifest(text: str, ns: str) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    for d in "\n$text".split("\n---") {
+        let r = Ref { kind: "", ns: ns.clone(), name: "" }
+        let meta = false
+        for l in d.lines() {
+            if !l.starts_with(" ") && !l.is_empty() { meta = l.starts_with("metadata:") }
+            if l.starts_with("kind: ") { r.kind = unquote(l[6..l.len()]) }
+            if meta && l.starts_with("  name: ") { r.name = unquote(l[8..l.len()]) }
+            if meta && l.starts_with("  namespace: ") { r.ns = unquote(l[13..l.len()]) }
+        }
+        if !r.kind.is_empty() && !r.name.is_empty() { out.push(r) }
+    }
+    out
+}
+
+/// A YAML word without its quotes.
+priv fn unquote(t: str) -> str { t.trim().replace("\"", "").replace("'", "") }
+
+/// Hides the values of each Secret in a manifest.
+pub fn mask_manifest(text: str) -> str {
+    let out: Vec<str> = []
+    for d in text.split("\n---") { out.push(if "\n$d".contains("\nkind: Secret") { mask_secret(d).trim_end() } else { d.clone() }) }
+    std.text.join(out, "\n---")
+}
+
+/// Whether Kubernetes takes this as a name.
+pub fn is_name(t: str) -> bool {
+    let b: [u8] = t
+    if b.len() == 0 || b.len() > 53 || b[0] == '-' || b[0] == '.' { return false }
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { return false } }
+    true
+}
+
+/// One helm command that changes something, unless changes are locked.
+priv fn App.helm_write(mut s: App, args: Vec<str>, say: str) {
+    if !s.unlocked { s.say("Changes are locked", true); return }
+    let id = s.id()
+    s.out.push(.Helm { id, args: args.clone(), input: "", shape: .Text })
+    s.say(say, false)
+}
+
+/// Does what was asked for a release, a chart or a repository. False when `d` is about none.
+fn App.perform_helm(mut s: App, d: Deed) -> bool {
+    let helm = !s.over && s.kinds.len() > 0 && s.kinds[s.kind].group == "helm"
+    match d {
+        .AddRepo => {
+            let f = s.entry.trim().split(" ")
+            f.retain({ x => !x.is_empty() })
+            if f.len() != 2 || !is_name(f[0]) || !(f[1].starts_with("https://") || f[1].starts_with("http://")) {
+                s.say("Write a short name and then the address, such as: bitnami https://charts.bitnami.com/bitnami", true)
+                s.ask = .AddRepo; s.focus = .Entry
+                return true
+            }
+            s.repo_id = s.id()
+            s.out.push(.Helm { id: s.repo_id, args: ["repo", "add", f[0].clone(), f[1].clone()], input: "", shape: .Text })
+            s.say("Adding ${f[0]}...", false)
+            true
+        }
+        .UpdateRepos => {
+            s.repo_id = s.id()
+            s.out.push(.Helm { id: s.repo_id, args: ["repo", "update"], input: "", shape: .Text })
+            s.say("Asking each repository for new versions...", false)
+            true
+        }
+        .Install => {
+            let f = s.entry.trim().split("/")
+            let name = f[f.len() - 1].clone()
+            let ns = if f.len() == 2 { f[0].clone() } else if s.ns.is_empty() { "default" } else { s.ns.clone() }
+            if f.len() > 2 || !is_name(name) || !is_name(ns) { s.say("Use small letters, digits and dashes, such as my-app or shop/my-app", true); s.ask = .Install; s.focus = .Entry; return true }
+            let (chart, version) = (s.want_chart.clone(), s.want_version.clone())
+            let id = s.open_editor("Install $name in $ns", .Helm(["install", name, chart.clone(), "--version=$version", "--namespace=$ns", "--create-namespace", "--values=-"]))
+            s.out.push(.Helm { id, args: ["show", "values", chart, "--version=$version"], input: "", shape: .Text })
+            true
+        }
+        _ => {
+            if !helm { return false }
+            let .Some(i) = s.selected() else { return true }
+            let (name, ns) = (s.rows[i].name.clone(), s.rows[i].ns.clone())
+            match d {
+                .Delete => s.helm_write(["uninstall", name.clone(), "--namespace=$ns"], "Uninstalling $name...")
+                .Rollback => s.helm_write(["rollback", name.clone(), s.want_rev.clone(), "--namespace=$ns"], "Rolling $name back to revision ${s.want_rev}...")
+                .Upgrade => {
+                    let (chart, version) = (s.want_chart.clone(), s.want_version.clone())
+                    if chart.is_empty() { s.update(.OpenPal(.Actions)); s.update(.Query("upgrade to")); return true }
+                    s.want_chart = ""
+                    // The editor holds all of the release's own values, so nothing else may linger.
+                    let id = s.open_editor("Upgrade $name to $version", .Helm(["upgrade", name.clone(), chart, "--version=$version", "--namespace=$ns", "--reset-values", "--values=-"]))
+                    s.out.push(.Helm { id, args: ["get", "values", name, "--namespace=$ns", "-o", "yaml"], input: "", shape: .Text })
+                }
+                _ => ()
+            }
+            true
+        }
+    }
+}

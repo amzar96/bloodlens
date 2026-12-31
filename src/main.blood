@@ -63,6 +63,7 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
                     .Clusters => c.focus(app.child("root").child("home").child("mid").child("top").child("find"))
                     .Filter => c.focus(app.child("root").child("main").child("right").child("up").child("mid").child("top").child("filter"))
                     .Palette => c.focus(app.child("root").child("pal").child("at").child("card").child("query"))
+                    .Entry => c.focus(app.child("root").child("ask").child("at").child("card").child("c").child("r").child("entry"))
                     .Dock => if s.dock < s.docks.len() {
                         c.focus(app.child("root").child("main").child("right").child("dock").child("body").index(s.docks[s.dock].id).child(if s.docks[s.dock].kind is .Edit { "edit" } else { "term" }))
                     }

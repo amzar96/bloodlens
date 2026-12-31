@@ -30,7 +30,7 @@ pub fn parse_details(body: str, k: Kind, reveal: bool) -> Details {
         let refs: Vec<(Ref, str)> = []
         links(root, "", ns, 0, mut refs)
         let to = Part { title: "Points to" }
-        for r in refs { to.facts.push(Fact { key: r.0.kind.clone(), value: r.0.name.clone(), act: .Some(.Jump(r.0.clone())), tone: tone_of(r.1) }) }
+        for r in refs { to.facts.push(Fact { key: r.0.kind.clone(), value: if r.1.is_empty() { r.0.name.clone() } else { "${r.0.name}, ${r.1}" }, act: .Some(.Jump(r.0.clone())), tone: tone_of(r.1) }) }
         let spec = root.get("spec") ?? root
         let status = root.get("status") ?? root
         if k.resource == "services" { service(spec, k, ns, node_str(meta, "name"), mut out) }

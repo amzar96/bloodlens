@@ -16,9 +16,9 @@ pub struct Kind {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Section { Workloads, Config, Network, Storage, Cluster, Access, Custom, More }
+pub enum Section { Workloads, Config, Network, Storage, Cluster, Access, Helm, GitOps, Autoscaling, Custom, More }
 
-pub const SECTIONS: [Section; 8] = [.Cluster, .Workloads, .Config, .Network, .Storage, .Access, .Custom, .More]
+pub const SECTIONS: [Section; 11] = [.Cluster, .Workloads, .Config, .Network, .Storage, .Helm, .GitOps, .Autoscaling, .Access, .Custom, .More]
 
 pub fn Section.label(s: Section) -> str {
     match s {
@@ -28,6 +28,9 @@ pub fn Section.label(s: Section) -> str {
         .Storage => "Storage"
         .Cluster => "Cluster"
         .Access => "Access"
+        .Helm => "Helm"
+        .GitOps => "GitOps"
+        .Autoscaling => "Autoscaling"
         .Custom => "Custom resources"
         .More => "More from Kubernetes"
     }
@@ -56,6 +59,8 @@ Network|networking.k8s.io|v1|networkpolicies|NetworkPolicy|n
 Network|discovery.k8s.io|v1|endpointslices|EndpointSlice|n
 Network|networking.k8s.io|v1|ingressclasses|IngressClass|c
 Network|local||forwards|PortForward|c
+Helm|helm||releases|Release|n
+Helm|helm||charts|Chart|c
 Storage||v1|persistentvolumeclaims|PersistentVolumeClaim|n
 Storage||v1|persistentvolumes|PersistentVolume|c
 Storage|storage.k8s.io|v1|storageclasses|StorageClass|c
@@ -78,6 +83,18 @@ Access|rbac.authorization.k8s.io|v1|clusterrolebindings|ClusterRoleBinding|c"
     }
     out
 }
+
+/// The sidebar section of an add-on's kinds.
+pub fn section_of(group: str) -> Section {
+    if group == "argoproj.io" || group.ends_with(".fluxcd.io") { return .GitOps }
+    if group.ends_with("keda.sh") || group.starts_with("karpenter.") || group.starts_with("autoscaling.") { return .Autoscaling }
+    if group == "external-secrets.io" { return .Config }
+    if group == "gateway.networking.k8s.io" { return .Network }
+    .Custom
+}
+
+/// Whether a table comes from this app or from helm, and not from Kubernetes.
+pub fn Kind.is_own(k: Kind) -> bool { k.group == "local" || k.group == "helm" }
 
 /// API path of a kind's collection, or of one object when `name` is set.
 pub fn Kind.path(k: Kind, ns: str, name: str) -> str {
@@ -109,6 +126,13 @@ pub fn Kind.icon(k: Kind) -> str {
         "networkpolicies" => "lock.shield"
         "endpointslices" => "link"
         "ingressclasses" => "tag"
+        "releases" => "shippingbox"
+        "charts" => "books.vertical"
+        "applications" | "applicationsets" => "arrow.triangle.branch"
+        "kustomizations" | "helmreleases" => "arrow.triangle.2.circlepath"
+        "externalsecrets" | "clusterexternalsecrets" => "key.icloud"
+        "rollouts" => "square.stack.3d.up"
+        "scaledobjects" | "scaledjobs" | "nodepools" => "arrow.up.left.and.arrow.down.right"
         "forwards" => "arrow.left.arrow.right"
         "persistentvolumeclaims" => "externaldrive.badge.checkmark"
         "persistentvolumes" => "externaldrive"
@@ -364,7 +388,7 @@ pub fn merge_discovery(body: [u8], mut kinds: Vec<Kind>) fails { std.json.Bad } 
                 kinds.push(Kind {
                     group: group.clone(), version: version.clone(), resource, kind
                     namespaced: node_str(r, "scope") == "Namespaced"
-                    section: if core { .More } else { .Custom }
+                    section: if core { .More } else { section_of(group) }
                 })
             }
         }
@@ -508,18 +532,20 @@ pub fn Tone.label(t: Tone) -> str { match t { .Ok => "Healthy", .Busy => "In pro
 pub fn tone_of(status: str) -> Tone {
     let s = status.trim()
     if s == "Running" || s == "Active" || s == "Ready" || s == "Bound" || s == "Available" || s == "Healthy"
-        || s == "Synced" || s == "Established" || s == "Normal" { return .Ok }
-    if s == "Completed" || s == "Succeeded" || s == "Complete" || s == "Released" { return .Done }
-    if s.contains("BackOff") || s.contains("Err") || s.contains("Fail") || s.contains("Invalid")
+        || s == "Synced" || s == "Established" || s == "Normal" || s == "deployed" || s == "SecretSynced" || s == "Valid" { return .Ok }
+    if s == "Completed" || s == "Succeeded" || s == "Complete" || s == "Released" || s == "superseded" { return .Done }
+    if s.contains("BackOff") || s.contains("Err") || s.contains("Fail") || s == "failed" || s == "Missing" || s.contains("Invalid")
         || s == "OOMKilled" || s == "Evicted" || s == "Lost" || s == "NotReady" || s.starts_with("NotReady,")
         || s == "Unknown" || s == "Degraded" { return .Bad }
     if s == "Pending" || s == "Terminating" || s == "ContainerCreating" || s == "PodInitializing"
-        || s == "Warning" || s == "Progressing" || s.starts_with("Init:") || s.ends_with("SchedulingDisabled") { return .Busy }
+        || s == "Warning" || s == "Progressing" || s == "OutOfSync" || s == "Suspended" || s == "Paused" || s.starts_with("pending-") || s == "uninstalling" || s.starts_with("Init:") || s.ends_with("SchedulingDisabled") { return .Busy }
     .None
 }
 
 /// `.Busy` for a ready count below its goal, such as `0/1`.
 pub fn ready_tone(cell: str) -> Tone {
+    if cell == "True" { return .Ok }
+    if cell == "False" { return .Bad }
     let f = cell.split("/")
     if f.len() != 2 { return .None }
     let have = std.num.parse_u64(f[0]) ?? 0
@@ -616,7 +642,13 @@ pub fn pair(text: str) -> (u64, u64) {
 /// Health of a whole row, for the overview. Each kind says it in its own columns.
 pub fn health(cols: Vec<Col>, cells: Vec<str>) -> Tone {
     let status = tone_of(named(cols, cells, "Status"))
-    let (have, want) = pair(named(cols, cells, "Ready"))
+    // Argo CD has two words, and other add-ons say `True` or `False`.
+    let add_on = tone_of(named(cols, cells, "Health Status"))
+    if status is .None && !(add_on is .None) { return if add_on is .Ok { tone_of(named(cols, cells, "Sync Status")) } else { add_on } }
+    let ready = named(cols, cells, "Ready")
+    if ready == "True" { return .Ok }
+    if ready == "False" { return .Bad }
+    let (have, want) = pair(ready)
     if status is .Ok && have < want { return .Busy }
     if !(status is .None) { return status }
     if want > 0 { return if have >= want { .Ok } else { .Busy } }

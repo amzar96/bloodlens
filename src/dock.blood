@@ -30,6 +30,8 @@ pub struct Dock {
     error: str = ""
     /// The fetch or save under way, or 0.
     busy: u64 = 0
+    /// Waits for the answer to a save, and not for the text to edit.
+    saving: bool = false
 
     pane: Option<ui.terminal.PaneState> = .None
     /// The command to start, for the main loop.
@@ -377,7 +379,8 @@ fn App.dock_ran(mut s: App, id: u64, ok: bool, out: str) -> bool {
     let .Some(i) = s.docks.find_index({ d => d.busy == id }) else { return false }
     s.docks[i].busy = 0
     if !ok { s.docks[i].error = out.clone(); return true }
-    if s.docks[i].ed.text().is_empty() { s.docks[i].ed = Editor.of(out.trim()); return true }
+    // Helm prints `null` for a release without values of its own.
+    if !s.docks[i].saving { s.docks[i].ed = Editor.of(if out.trim() == "null" { "# This release has no values of its own yet. Write them here.\n" } else { out.trim().clone() }); return true }
     s.say(out.trim(), false)
     s.dock_close(i)
     true
@@ -445,6 +448,7 @@ fn App.dock_do(mut s: App, move m: DockMsg) {
             let id = s.id()
             s.docks[i].busy = id
             s.docks[i].error = ""
+            s.docks[i].saving = true
             let input = s.docks[i].ed.text()
             match s.docks[i].save {
                 .Replace => s.out.push(.Run { id, args: ["replace", "-f", "-"], input })

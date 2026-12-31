@@ -121,7 +121,7 @@ fn edit_pane(s: App, mut v: ui.View<Msg>, w: f32) {
         v.text("n", note, text_style(mut v, if d.ed.dirty { tone_color(.Busy) } else { muted() }, 12.0, ui.FACE_REGULAR))
         v.spacer("s", .Fill, .Hug)
         pill(mut v, "no", "Cancel", false, .Dock(.Close(s.dock)))
-        pill(mut v, "yes", match d.save { .Replace => "Save  ⌘S", .Apply => "Create  ⌘S", .Helm(_) => "Install  ⌘S" }, true, .Dock(.Save))
+        pill(mut v, "yes", match d.save { .Replace => "Save  ⌘S", .Apply => "Create  ⌘S", .Helm(args) => if args[0] == "install" { "Install  ⌘S" } else { "Upgrade  ⌘S" } }, true, .Dock(.Save))
     }
     hair(mut v, "h")
     if !d.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => problem(mut v, "e", d.error) } }
