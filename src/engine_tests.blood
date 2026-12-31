@@ -1,0 +1,12 @@
+namespace bloodlens
+
+test "errors show the server's own words, in JSON, YAML or plain text" {
+    assert explain(403, "{\"kind\":\"Status\",\"message\":\"pods is forbidden\"}") == "pods is forbidden"
+    assert explain(404, "code: 404\nmessage: namespaces not found\nreason: NotFound\n") == "namespaces not found"
+    assert explain(502, "") == "the server answered 502"
+}
+
+test "a log line can't carry colors, control characters or broken text" {
+    assert clean_line("\x1b[31mred\x1b[0m\tx\x07") == "red    x"
+    assert clean_line([104u8, 105u8, 255u8]).starts_with("hi")
+}

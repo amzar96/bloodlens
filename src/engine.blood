@@ -1,0 +1,670 @@
+/// The engine: one background thread that owns the proxy, every socket and all JSON parsing.
+/// The UI thread only sends a `Cmd` and applies an `Ev`, so a slow cluster can't delay a frame.
+///
+/// Security. The app never reads a credential and speaks no TLS of its own: Blood's TLS is
+/// unaudited. `kubectl proxy` does both, on a Unix socket in a 0700 folder, and refuses every method
+/// but reads. A write is always a separate, short `kubectl` command.
+namespace bloodlens
+
+pub enum Cmd {
+    LoadContexts
+    Connect { ctx: str }
+    Disconnect
+    /// Lists and then watches a collection, as tables.
+    Watch { id: u64, path: str }
+    /// Fetches one document.
+    Get { id: u64, path: str, accept: str }
+    /// Follows a log, line by line.
+    Follow { id: u64, path: str }
+    Stop { id: u64 }
+    /// Runs `kubectl` once in the connected context, with `input` on its standard input.
+    Run { id: u64, args: Vec<str>, input: str }
+    Quit
+}
+
+pub enum Ev {
+    Contexts(Contexts)
+    ContextsFailed(str)
+    Connected { ctx: str, ms: u64 }
+    ConnectFailed(str)
+    Kinds(Vec<Kind>)
+    /// A page of a list. `first` replaces what was there; `last` means the watch is starting.
+    Page { id: u64, page: Page, first: bool, last: bool }
+    Changes { id: u64, items: Vec<Change> }
+    Doc { id: u64, body: str }
+    Lines { id: u64, lines: Vec<str> }
+    /// A stream failed. `retry` says whether the engine tries again by itself.
+    Failed { id: u64, message: str, retry: bool }
+    Ended { id: u64 }
+    Ran { id: u64, ok: bool, out: str }
+}
+
+pub const TABLE_ACCEPT: str = "application/json;as=Table;g=meta.k8s.io;v=v1"
+pub const YAML_ACCEPT: str = "application/yaml"
+const DISCOVERY_ACCEPT: str = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList"
+/// Stream ids at or above this are the engine's own.
+const OWN_ID: u64 = 1 << 60
+const PAGE_ROWS: u64 = 500
+/// A response larger than this is refused rather than held in memory.
+const MAX_BODY: u64 = 256 * 1024 * 1024
+const WAKE: std.sys.Token = std.sys.Token { raw: std.u64.MAX - 1 }
+
+@derive(Copy, Eq)
+priv enum What { List, Watching, Doc, Log, Discovery }
+
+priv struct Stream {
+    id: u64
+    what: What
+    path: str
+    accept: str
+    /// Raw descriptor, or -1 while waiting to retry.
+    raw: i32 = -1
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    head_done: bool = false
+    status: u64 = 0
+    length: Option<u64> = .None
+    rv: str = ""
+    next: str = ""
+    first: bool = true
+    fails: u64 = 0
+    retry_at: u64 = 0
+}
+
+/// The UI's end of the engine.
+pub linear struct Engine {
+    cmds: std.sync.Sink<Cmd>
+    evs: std.sync.Channel<Ev>
+    waker: std.sys.Waker
+    /// Becomes readable when `evs` has something.
+    ready_fd: i32
+    thread: std.sys.Thread<()>
+}
+
+priv linear struct Seat {
+    cmds: std.sync.Channel<Cmd>
+    out: Out
+    poller: std.sys.Poller
+    env: Vec<str>
+    dir: str
+}
+
+/// Sends events and wakes the UI.
+priv linear struct Out { evs: std.sync.Sink<Ev>, fd: i32 }
+
+priv fn Out.send(o: Out, move ev: Ev) needs { std.os.Libc } {
+    let _ = o.evs.send(move ev)
+    // A full pipe already means "wake up", so a refused byte loses nothing.
+    std.os.write_raw_all(o.fd, "x") catch { std.os.Errno { .. } => () }
+}
+
+priv fn Out.share(o: Out) -> Out { Out { evs: o.evs.share(), fd: o.fd } }
+priv fn Out.release(move o: Out) { let Out { evs, .. } = move o; std.sync.Sink.release(move evs) }
+
+pub fn Engine.start() -> Engine
+    needs { std.sys.Env, std.sys.Poll, std.sys.Threads, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let (r, w) = std.os.unix_pair_nonblocking()?
+    let ready_fd = std.os.into_raw(move r)
+    let wake_fd = std.os.into_raw(move w)
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(WAKE)?
+    let cmds: std.sync.Channel<Cmd> = std.sync.Channel.unbounded()
+    let evs: std.sync.Channel<Ev> = std.sync.Channel.unbounded()
+    let sink = cmds.sink()
+    let tmp = (std.sys.Env.var("TMPDIR") ?? "/tmp").clone()
+    while tmp.ends_with("/") { tmp = tmp[0..tmp.len() - 1].clone() }
+    let seat = Seat {
+        cmds: move cmds
+        out: Out { evs: evs.sink(), fd: wake_fd }
+        poller: move poller
+        env: child_env()
+        dir: "$tmp/bloodlens-${std.os.current_pid()}"
+    }
+    match std.sys.Thread.spawn(move seat, { move s => engine_main(move s) }) {
+        .Ok(thread) => Engine { cmds: move sink, evs: move evs, waker: move waker, ready_fd, thread: move thread }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            engine_drop_seat(move arg)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move evs)
+            std.sys.Waker.release(move waker)
+            fail error
+        }
+    }
+}
+
+pub fn Engine.send(e: Engine, move cmd: Cmd) {
+    let _ = e.cmds.send(move cmd)
+    e.waker.wake()
+}
+
+/// Takes everything that has arrived.
+pub fn Engine.take(e: Engine, mut into: Vec<Ev>) needs { std.os.Libc } {
+    let sink = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(e.ready_fd)
+    while true {
+        let n = sink.read_from_fd_upto(fd, 4096) catch { std.os.Errno { .. } => 0 }
+        if n < 4096 { break }
+        sink.clear()
+    }
+    let _ = std.os.into_raw(move fd)
+    let _ = e.evs.drain(mut into)
+}
+
+pub fn Engine.stop(move e: Engine) {
+    e.send(.Quit)
+    let Engine { cmds, evs, waker, thread, .. } = move e
+    std.sys.Thread.join(move thread)
+    std.sync.Sink.release(move cmds)
+    std.sync.Channel.release(move evs)
+    std.sys.Waker.release(move waker)
+}
+
+priv fn engine_drop_seat(move s: Seat) needs { std.sys.Poll } {
+    let Seat { cmds, out, poller, .. } = move s
+    std.sync.Channel.release(move cmds)
+    out.release()
+    std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => () }
+}
+
+/// The environment for kubectl. An app opened from Finder gets a bare PATH, without the places
+/// where kubectl and login helpers such as `aws` live, so those are added at the end.
+priv fn child_env() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let out: Vec<str> = []
+    let path = "/usr/bin:/bin:/usr/sbin:/sbin"
+    for kv in std.sys.Env.vars() {
+        if kv.0 == "PATH" { path = kv.1.clone() } else { out.push("${kv.0}=${kv.1}") }
+    }
+    out.push("PATH=$path:/opt/homebrew/bin:/usr/local/bin:$home/.asdf/shims:$home/.local/bin:$home/bin:$home/.krew/bin:$home/google-cloud-sdk/bin")
+    out
+}
+
+/// Runs the rest of its arguments until standard input closes, then stops them and removes the
+/// folder. The kernel closes that pipe however the app ends, so no proxy outlives it, crash included.
+/// `mkdir` fails if the folder exists, so nobody can prepare one for us.
+const GUARD: str = r#"umask 077; d=$1; shift; mkdir "$d" || exit 1; "$@" & p=$!; exec >&- 2>&-; cat >/dev/null; kill $p; wait $p; rm -rf "$d""#
+
+priv struct Proxy {
+    child: std.sys.IoChild
+    ctx: str
+    sock: str
+    started: u64
+    ready: bool = false
+    errors: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct Core {
+    env: Vec<str>
+    dir: str
+    generation: u64 = 0
+    /// The running proxy: none or one.
+    proxy: Vec<Proxy> = Vec.new_linear()
+    streams: Vec<Stream> = []
+    kinds: Vec<Kind> = []
+    next_own: u64 = OWN_ID
+}
+
+priv linear struct JobArg { id: u64, cmd: std.sys.Command, input: str, out: Out }
+
+priv fn engine_main(move seat: Seat)
+    needs { std.sys.Poll, std.sys.Threads, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
+{
+    let Seat { cmds, out, poller, env, dir } = move seat
+    let st = Core { env: move env, dir: move dir }
+    let jobs: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    let events: Vec<std.sys.PollEvent> = []
+    let running = true
+    while running {
+        let timeout = wait_ns(st, std.sys.Clock.now())
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(timeout)) catch { std.sys.IoError { .. } => 0 }
+        while cmds.try_recv() is .Ok(cmd) {
+            match move cmd {
+                .Quit => running = false
+                .LoadContexts => {
+                    let c = kubectl(st.env, ["config", "view", "-o", "json"])
+                    start_job(mut jobs, 0, move c, "", out)
+                }
+                .Run { id, args, input } => {
+                    let full: Vec<str> = []
+                    if st.proxy.len() > 0 { full.push("--context=${st.proxy[0].ctx}") }
+                    for a in args { full.push(a.clone()) }
+                    start_job(mut jobs, id, kubectl(st.env, full), input, out)
+                }
+                .Connect { ctx } => { close_all(mut st, mut poller); connect(mut st, ctx, out) }
+                .Disconnect => close_all(mut st, mut poller)
+                .Watch { id, path } => open(mut st, mut poller, Stream { id, what: .List, path, accept: TABLE_ACCEPT }, out)
+                .Get { id, path, accept } => open(mut st, mut poller, Stream { id, what: .Doc, path, accept }, out)
+                .Follow { id, path } => open(mut st, mut poller, Stream { id, what: .Log, path, accept: "*/*" }, out)
+                .Stop { id } => {
+                    if stream_ix(st, id) is .Some(i) { drop_stream(mut st, i, mut poller) }
+                }
+            }
+        }
+        if !running { break }
+        tend_proxy(mut st, mut poller, out)
+        for ev in events {
+            if stream_ix(st, ev.token.raw) is .Some(i) { pump(mut st, i, mut poller, out) }
+        }
+        retry_due(mut st, mut poller, out)
+        reap(mut jobs, false)
+    }
+    close_all(mut st, mut poller)
+    let Core { proxy, .. } = move st
+    std.Vec.drain_with(move proxy) { move p => { let Proxy { child, .. } = move p; child.abort() } }
+    std.Vec.drain_with(move jobs) { move j => std.sys.Thread.join(move j) }
+    std.sync.Channel.release(move cmds)
+    out.release()
+    std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn stream_ix(st: Core, id: u64) -> Option<u64> { st.streams.find_index({ s => s.id == id }) }
+
+/// How long the engine may sleep: briefly while kubectl starts, else until a retry is due.
+priv fn wait_ns(st: Core, now: u64) -> u64 {
+    let out: u64 = 2_000_000_000
+    if st.proxy.len() > 0 && !st.proxy[0].ready { return 5_000_000 }
+    for s in st.streams {
+        if s.raw < 0 { out = std.num.min(out, if s.retry_at > now { s.retry_at - now } else { 0 }) }
+    }
+    out
+}
+
+// kubectl ------------------------------------------------------------------------------------------
+
+/// `env` finds kubectl on the PATH given to the child, not on the app's own.
+priv fn kubectl(env: Vec<str>, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args.push("kubectl")
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = 60_000_000_000
+    cmd
+}
+
+priv fn start_job(mut jobs: Vec<std.sys.Thread<()>>, id: u64, move cmd: std.sys.Command, input: str, out: Out)
+    needs { std.sys.Threads, std.sys.Process, std.os.Libc }
+{
+    match std.sys.Thread.spawn(JobArg { id, cmd: move cmd, input: input.clone(), out: out.share() }, { move a => run_job(move a) }) {
+        .Ok(t) => jobs.push_linear(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let JobArg { out: o, .. } = move arg
+            o.send(.Ran { id, ok: false, out: "couldn't start a thread" })
+            o.release()
+        }
+    }
+}
+
+priv fn run_job(move a: JobArg) needs { std.sys.Process, std.os.Libc } {
+    let JobArg { id, cmd, input, out } = move a
+    let (ok, text) = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        if !input.is_empty() { child.write_all(input) catch { std.sys.IoError { .. } => () } }
+        child.close_stdin()
+        let res = child.close()?
+        let ok = res.status is .Code { code: 0 }
+        (ok, if ok { res.stdout.clone() } else if res.timed_out { "kubectl took too long" } else { res.stderr.trim().clone() })
+    } catch { std.sys.IoError { kind, .. } => (false, "couldn't run kubectl: ${kind.message()}") }
+    if id != 0 { out.send(.Ran { id, ok, out: move text }) }
+    else if !ok { out.send(.ContextsFailed(move text)) }
+    else {
+        try { out.send(.Contexts(parse_contexts(text)?)) } catch { std.json.Bad { .. } => out.send(.ContextsFailed("kubectl printed a config this app can't read")) }
+    }
+    out.release()
+}
+
+priv fn reap(mut jobs: Vec<std.sys.Thread<()>>, all: bool) {
+    let i: u64 = 0
+    while i < jobs.len() {
+        if all || jobs[i].is_finished() {
+            let t = jobs.swap_remove(i) catch { NotFound {} => return }
+            std.sys.Thread.join(move t)
+        } else { i += 1 }
+    }
+}
+
+// Proxy --------------------------------------------------------------------------------------------
+
+priv fn connect(mut st: Core, ctx: str, out: Out) needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
+    st.generation += 1
+    let dir = "${st.dir}-${st.generation}"
+    let sock = "$dir/k.sock"
+    if sock.len() > std.os.UNIX_PATH_MAX { out.send(.ConnectFailed("the temporary folder's path is too long for a socket")); return }
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", GUARD, "bloodlens", dir, "kubectl", "proxy", "--unix-socket=$sock", "--context=$ctx",
+        "--reject-methods=^(POST|PUT|PATCH|DELETE|CONNECT)$$"] { cmd.args.push(a.clone()) }
+    cmd.env = .Some(st.env.clone())
+    let opts = std.sys.SpawnOptions { own_group: true, ..std.sys.SpawnOptions.piped() }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        st.kinds = builtin_kinds()
+        st.proxy.push_linear(Proxy { child: move child, ctx: ctx.clone(), sock, started: std.sys.Clock.now() })
+    } catch { std.sys.IoError { kind, .. } => out.send(.ConnectFailed("couldn't start kubectl: ${kind.message()}")) }
+}
+
+/// Drains the proxy's error output, and notices when its socket starts to answer.
+priv fn tend_proxy(mut st: Core, mut poller: std.sys.Poller, out: Out)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
+{
+    let p = try { st.proxy.pop_linear()? } catch { NotFound {} => return }
+    let failed = ""
+    let became_ready = false
+    let _ = p.child.read_stderr_within(mut p.errors, 0) catch { std.sys.IoError { .. } => 0 }
+    if p.errors.len() > 16_384 { p.errors.clear() }
+    if !p.ready {
+        let waited = std.sys.Clock.now() - p.started
+        became_ready = try { std.sys.Net.close_quiet(std.os.unix_connect(p.sock)?); true } catch { std.os.Errno { .. } => false }
+        if became_ready {
+            p.ready = true
+            out.send(.Connected { ctx: p.ctx.clone(), ms: waited / 1_000_000 })
+        } else {
+            let text = p.errors.to_str() ?? ""
+            if text.contains("rror") || text.contains("not found") || waited > 15_000_000_000 {
+                failed = if text.is_empty() { "kubectl proxy didn't start" } else { text.trim().clone() }
+            }
+        }
+    }
+    st.proxy.push_linear(move p)
+    if became_ready {
+        for path in ["/api", "/apis"] {
+            st.next_own += 1
+            let id = st.next_own
+            open(mut st, mut poller, Stream { id, what: .Discovery, path: path.clone(), accept: DISCOVERY_ACCEPT }, out)
+        }
+    }
+    if !failed.is_empty() { out.send(.ConnectFailed(move failed)); close_all(mut st, mut poller) }
+}
+
+priv fn close_all(mut st: Core, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Process } {
+    while st.streams.len() > 0 { drop_stream(mut st, st.streams.len() - 1, mut poller) }
+    while st.proxy.len() > 0 {
+        let p = try { st.proxy.pop_linear()? } catch { NotFound {} => return }
+        let Proxy { child, .. } = move p
+        // Closing its input is what stops the guard; it then stops kubectl and removes the folder.
+        child.close_stdin()
+        let _ = child.wait_within(2_000_000_000) catch { std.sys.IoError { .. } => .None }
+        child.abort()
+    }
+}
+
+// Streams ------------------------------------------------------------------------------------------
+
+priv fn hang_up(mut s: Stream, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    if s.raw < 0 { return }
+    std.sys.Poll.deregister(mut poller, s.raw) catch { std.sys.IoError { .. } => () }
+    std.sys.Net.close_quiet(std.os.from_raw(s.raw))
+    s.raw = -1
+}
+
+priv fn drop_stream(mut st: Core, i: u64, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    hang_up(mut st.streams[i], mut poller)
+    let _ = st.streams.swap_remove(i) catch { NotFound {} => return }
+}
+
+priv fn open(mut st: Core, mut poller: std.sys.Poller, move s: Stream, out: Out)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+{
+    if stream_ix(st, s.id) is .Some(i) { drop_stream(mut st, i, mut poller) }
+    st.streams.push(move s)
+    request(mut st, st.streams.len() - 1, mut poller, out)
+}
+
+/// The path of a stream's next request.
+priv fn target(s: Stream) -> str {
+    match s.what {
+        .List => {
+            let p = "${s.path}?includeObject=Metadata&limit=$PAGE_ROWS"
+            if !s.next.is_empty() { p.push("&continue="); p.push(url_escape(s.next)) }
+            p
+        }
+        .Watching => "${s.path}?includeObject=Metadata&watch=1&allowWatchBookmarks=true&resourceVersion=${url_escape(s.rv)}"
+        _ => s.path.clone()
+    }
+}
+
+/// Sends the stream's request on a new connection. HTTP/1.0 makes the server end a body by closing,
+/// so there are no chunks to decode.
+priv fn request(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+{
+    let sock = if st.proxy.len() > 0 { st.proxy[0].sock.clone() } else { "" }
+    let head = "GET ${target(st.streams[i])} HTTP/1.0\r\nHost: localhost\r\nAccept: ${st.streams[i].accept}\r\n\r\n"
+    let id = st.streams[i].id
+    st.streams[i].rx.clear()
+    st.streams[i].head_done = false
+    st.streams[i].length = .None
+    let why = try { st.streams[i].raw = dial(sock, head, id, mut poller)?; "" }
+        catch { std.sys.IoError { kind, .. } => "no answer from kubectl proxy: ${kind.message()}" }
+    if !why.is_empty() { fail_stream(mut st, i, mut poller, out, why) }
+}
+
+priv fn dial(sock: str, head: str, id: u64, mut poller: std.sys.Poller) -> i32
+    needs { std.sys.Poll, std.sys.Net, std.os.Libc } fails { std.sys.IoError }
+{
+    let fd = try { std.os.unix_connect(sock)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, sock) }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, head)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
+    std.os.into_raw(move fd)
+}
+
+/// Reports a failure. Lists, watches and logs try again, more slowly each time.
+priv fn fail_stream(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out, why: str)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+{
+    hang_up(mut st.streams[i], mut poller)
+    st.streams[i].fails += 1
+    let what = st.streams[i].what
+    let fails = st.streams[i].fails
+    let again = !(what is .Doc | .Log)
+    // A dropped watch is routine: say so only when it keeps failing.
+    if !(what is .Discovery) && (!(what is .Watching) || fails > 2) { out.send(.Failed { id: st.streams[i].id, message: why.clone(), retry: again }) }
+    if !again { drop_stream(mut st, i, mut poller); return }
+    if !(what is .Watching) { st.streams[i].next = ""; st.streams[i].first = true }
+    st.streams[i].retry_at = std.sys.Clock.now() + std.num.min(500_000_000 * (1u64 << std.num.min(fails, 6)), 30_000_000_000)
+}
+
+priv fn retry_due(mut st: Core, mut poller: std.sys.Poller, out: Out)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+{
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < st.streams.len() {
+        if st.streams[i].raw < 0 && st.streams[i].retry_at <= now { request(mut st, i, mut poller, out) }
+        i += 1
+    }
+}
+
+/// Reads what a socket has and hands over whatever is complete.
+priv fn pump(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+{
+    if st.streams[i].raw < 0 { return }
+    let eof = read_all(mut st.streams[i])
+    if st.streams[i].rx.len() > MAX_BODY { fail_stream(mut st, i, mut poller, out, "the answer is too large"); return }
+    if !st.streams[i].head_done { read_head(mut st.streams[i]) }
+    if st.streams[i].head_done && st.streams[i].status == 200 {
+        if st.streams[i].what is .Watching {
+            if !take_changes(mut st.streams[i], out) {
+                // The server forgot our version: list again.
+                st.streams[i].what = .List
+                hang_up(mut st.streams[i], mut poller)
+                st.streams[i].next = ""
+                st.streams[i].first = true
+                st.streams[i].retry_at = std.sys.Clock.now() + 500_000_000
+                return
+            }
+        }
+        if st.streams[i].what is .Log { take_lines(mut st.streams[i], out, eof) }
+    }
+    if eof { finish(mut st, i, mut poller, out) }
+}
+
+/// Reads until the socket is empty. True once the server has closed it.
+priv fn read_all(mut s: Stream) -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(s.raw)
+    let eof = false
+    while s.rx.len() <= MAX_BODY {
+        let n = try { s.rx.read_from_fd_upto(fd, 1024 * 1024)? } catch {
+            std.os.Errno { code } => { eof = code != std.os.EAGAIN && code != std.os.EINTR; break }
+        }
+        if n == 0 { eof = true; break }
+    }
+    let _ = std.os.into_raw(move fd)
+    eof
+}
+
+priv fn read_head(mut s: Stream) {
+    let b = s.rx.view_of()
+    let end: u64 = 0
+    let i: u64 = 0
+    while i + 3 < b.len() { if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { end = i + 4; break }; i += 1 }
+    if end == 0 { return }
+    let head = std.text.from_utf8_slice(b[0..end]) ?? ""
+    s.status = if head.len() > 12 { std.num.parse_u64(head[9..12]) ?? 0 } else { 0 }
+    for line in head.lines() {
+        if line.len() > 15 && lower(line[0..15]) == "content-length:" { s.length = .Some(std.num.parse_u64(line[15..line.len()].trim()) ?? 0) }
+    }
+    s.head_done = true
+    s.rx.consume(end)
+}
+
+/// Returns where the last complete line ended.
+priv fn last_newline(b: [u8]) -> u64 {
+    let i = b.len()
+    while i > 0 { if b[i - 1] == '\n' { return i }; i -= 1 }
+    0
+}
+
+/// False when the server ended the watch with an error, such as a resource version it forgot.
+priv fn take_changes(mut s: Stream, out: Out) -> bool needs { std.os.Libc } {
+    let end = last_newline(s.rx.view_of())
+    if end == 0 { return true }
+    let items: Vec<Change> = []
+    let good = true
+    let at: u64 = 0
+    {
+        let b = s.rx.view_of()
+        for i in 0..end {
+            if b[i] != '\n' { continue }
+            if i > at {
+                let c = parse_watch(b[at..i]) catch { std.json.Bad { .. } => Change { verb: .Error, page: Page {} } }
+                if c.verb is .Error { good = false; break }
+                if !c.page.rv.is_empty() { s.rv = c.page.rv.clone() }
+                if !(c.verb is .Bookmark) { items.push(move c) }
+            }
+            at = i + 1
+        }
+    }
+    s.rx.consume(end)
+    s.fails = 0
+    if items.len() > 0 { out.send(.Changes { id: s.id, items: move items }) }
+    good
+}
+
+priv fn take_lines(mut s: Stream, out: Out, eof: bool) needs { std.os.Libc } {
+    let end = if eof { s.rx.len() } else { last_newline(s.rx.view_of()) }
+    if end == 0 { return }
+    let lines: Vec<str> = []
+    {
+        let b = s.rx.view_of()
+        let at: u64 = 0
+        for i in 0..end {
+            if b[i] == '\n' { lines.push(clean_line(b[at..i])); at = i + 1 }
+        }
+        if at < end { lines.push(clean_line(b[at..end])) }
+    }
+    s.rx.consume(end)
+    out.send(.Lines { id: s.id, lines: move lines })
+}
+
+/// The server closed the connection: act on the finished answer.
+priv fn finish(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+{
+    let what = st.streams[i].what
+    let id = st.streams[i].id
+    let status = st.streams[i].status
+    let short = if st.streams[i].length is .Some(n) { st.streams[i].rx.len() < n } else { false }
+    if !st.streams[i].head_done || (short && !(what is .Log | .Watching)) {
+        fail_stream(mut st, i, mut poller, out, "the connection closed early")
+        return
+    }
+    if status != 200 {
+        // 410 Gone: the version to watch from is too old, so list again.
+        if status == 410 && what is .Watching { st.streams[i].what = .List }
+        let why = explain(status, st.streams[i].rx.view_of())
+        let hint = if st.proxy.len() > 0 { last_line(st.proxy[0].errors.to_str() ?? "") } else { "" }
+        if status >= 500 && !hint.is_empty() { why = "$why ($hint)" }
+        fail_stream(mut st, i, mut poller, out, why)
+        return
+    }
+    hang_up(mut st.streams[i], mut poller)
+    let body = std.mem.take(mut st.streams[i].rx)
+    match what {
+        .List => {
+            let page = try { parse_table(body.view_of())? } catch {
+                std.json.Bad { .. } => { fail_stream(mut st, i, mut poller, out, "the server's list couldn't be read"); return }
+            }
+            st.streams[i].next = page.next.clone()
+            st.streams[i].rv = page.rv.clone()
+            st.streams[i].fails = 0
+            let last = page.next.is_empty()
+            out.send(.Page { id, page: move page, first: st.streams[i].first, last })
+            st.streams[i].first = false
+            if last { st.streams[i].what = .Watching }
+            request(mut st, i, mut poller, out)
+        }
+        // A server ends every watch after some minutes. Go on from the last version seen.
+        .Watching => st.streams[i].retry_at = std.sys.Clock.now() + 100_000_000
+        .Doc => { out.send(.Doc { id, body: body.to_str() ?? "" }); drop_stream(mut st, i, mut poller) }
+        .Log => { out.send(.Ended { id }); drop_stream(mut st, i, mut poller) }
+        .Discovery => {
+            merge_discovery(body.view_of(), mut st.kinds) catch { std.json.Bad { .. } => () }
+            out.send(.Kinds(st.kinds.clone()))
+            drop_stream(mut st, i, mut poller)
+        }
+    }
+}
+
+priv fn last_line(s: str) -> str {
+    let v = s.trim().lines()
+    if v.len() == 0 { "" } else { v[v.len() - 1].clone() }
+}
+
+/// The server's own message when it sent a Status object, else its plain text.
+pub fn explain(status: u64, body: [u8]) -> str {
+    let text = ""
+    try {
+        let c = std.json.Cursor.new(body)
+        text = c.str_or("message", "")?
+    } catch { std.json.Bad { .. } => text = (std.text.from_utf8_slice(body) ?? "").trim().clone() }
+    // A Status asked for as YAML.
+    for line in text.lines() { if line.starts_with("message: ") { return line[9..line.len()].clone() } }
+    if text.is_empty() { "the server answered $status" } else { text }
+}
+
+/// One log line as plain text: invalid bytes, colors and control characters are dropped, so a
+/// container can't draw on the app.
+pub fn clean_line(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 27 {
+            i += 1
+            if i < b.len() && b[i] == '[' {
+                i += 1
+                while i < b.len() && !(b[i] >= 64 && b[i] <= 126) { i += 1 }
+            }
+            i += 1
+            continue
+        }
+        if c == '\t' { out.push_str("    ") } else if c >= 32 && c != 127 { out.push_byte(c) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
