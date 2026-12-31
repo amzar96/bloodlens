@@ -16,9 +16,9 @@ pub struct Kind {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Section { Workloads, Config, Network, Storage, Cluster, Access, Custom }
+pub enum Section { Workloads, Config, Network, Storage, Cluster, Access, Custom, More }
 
-pub const SECTIONS: [Section; 7] = [.Workloads, .Config, .Network, .Storage, .Cluster, .Access, .Custom]
+pub const SECTIONS: [Section; 8] = [.Cluster, .Workloads, .Config, .Network, .Storage, .Access, .Custom, .More]
 
 pub fn Section.label(s: Section) -> str {
     match s {
@@ -28,7 +28,8 @@ pub fn Section.label(s: Section) -> str {
         .Storage => "Storage"
         .Cluster => "Cluster"
         .Access => "Access"
-        .Custom => "Custom"
+        .Custom => "Custom resources"
+        .More => "More from Kubernetes"
     }
 }
 
@@ -84,6 +85,42 @@ pub fn Kind.path(k: Kind, ns: str, name: str) -> str {
     p.push("/"); p.push(k.resource)
     if !name.is_empty() { p.push("/"); p.push(url_escape(name)) }
     p
+}
+
+/// Name of the macOS symbol that stands for this kind.
+pub fn Kind.icon(k: Kind) -> str {
+    match k.resource {
+        "pods" => "cube"
+        "deployments" => "square.stack.3d.up"
+        "statefulsets" => "cylinder.split.1x2"
+        "daemonsets" => "square.grid.3x3"
+        "replicasets" => "square.on.square"
+        "jobs" => "checkmark.square"
+        "cronjobs" => "clock.arrow.circlepath"
+        "configmaps" => "doc.text"
+        "secrets" => "key"
+        "horizontalpodautoscalers" => "arrow.up.left.and.arrow.down.right"
+        "poddisruptionbudgets" => "shield"
+        "resourcequotas" => "gauge"
+        "limitranges" => "ruler"
+        "services" => "point.3.connected.trianglepath.dotted"
+        "ingresses" => "arrow.right.to.line"
+        "networkpolicies" => "lock.shield"
+        "endpointslices" => "link"
+        "ingressclasses" => "tag"
+        "persistentvolumeclaims" => "externaldrive.badge.checkmark"
+        "persistentvolumes" => "externaldrive"
+        "storageclasses" => "internaldrive"
+        "nodes" => "server.rack"
+        "namespaces" => "square.3.layers.3d"
+        "events" => "bell"
+        "serviceaccounts" => "person.crop.circle"
+        "roles" => "person.text.rectangle"
+        "rolebindings" => "person.2"
+        "clusterroles" => "person.badge.key"
+        "clusterrolebindings" => "person.3"
+        _ => "puzzlepiece.extension"
+    }
 }
 
 /// `resource.version.group`, the form that names a kind to kubectl without ambiguity.
@@ -309,7 +346,7 @@ pub fn merge_discovery(body: [u8], mut kinds: Vec<Kind>) fails { std.json.Bad } 
                 kinds.push(Kind {
                     group: group.clone(), version: version.clone(), resource, kind
                     namespaced: node_str(r, "scope") == "Namespaced"
-                    section: if core { .Cluster } else { .Custom }
+                    section: if core { .More } else { .Custom }
                 })
             }
         }
@@ -324,6 +361,37 @@ priv fn node_str(n: std.json.DocNode, key: str) -> str {
 
 @derive(Eq, Show)
 pub struct Context { name: str, cluster: str, server: str, ns: str }
+
+/// A context and the kubeconfig file it is in. An empty file means kubectl's own choice:
+/// `$KUBECONFIG`, or `~/.kube/config`.
+@derive(Eq, Show, std.Default)
+pub struct Target { file: str = "", name: str = "" }
+
+/// The arguments that point any kubectl command at this cluster.
+pub fn Target.args(t: Target) -> Vec<str> {
+    let out: Vec<str> = []
+    if !t.file.is_empty() { out.push("--kubeconfig=${t.file}") }
+    out.push("--context=${t.name}")
+    out
+}
+
+/// One or two letters for a cluster's badge: `prod-eu` is `PE`, `minikube` is `MI`.
+pub fn initials(name: str) -> str {
+    // An EKS context is named by its ARN: only the cluster's own name tells them apart.
+    let parts = name.split("/")
+    let words: Vec<str> = []
+    let word = ""
+    for c in parts[parts.len() - 1].chars() {
+        if c == '-' || c == '_' || c == '.' || c == ' ' || c == ':' || c == '@' { if !word.is_empty() { words.push(word.clone()); word = "" } }
+        else { word.push_char(c) }
+    }
+    if !word.is_empty() { words.push(word) }
+    if words.len() == 0 { return "?" }
+    let out = ""
+    if words.len() > 1 { for w in words[0..2] { for c in w.chars() { out.push_char(c); break } } }
+    else { let n: u64 = 0; for c in words[0].chars() { if n < 2 { out.push_char(c) }; n += 1 } }
+    out.upper()
+}
 
 pub struct Contexts { items: Vec<Context> = [], current: str = "" }
 
@@ -378,6 +446,10 @@ pub fn age(created: i64, now: i64) -> str {
 
 @derive(Copy, Eq, Show)
 pub enum Tone { None, Ok, Busy, Bad, Done }
+
+pub const TONES: [Tone; 5] = [.Ok, .Busy, .Bad, .Done, .None]
+pub fn Tone.index(t: Tone) -> u64 { match t { .Ok => 0, .Busy => 1, .Bad => 2, .Done => 3, .None => 4 } }
+pub fn Tone.label(t: Tone) -> str { match t { .Ok => "Healthy", .Busy => "In progress", .Bad => "Failing", .Done => "Completed", .None => "Idle" } }
 
 /// What a status word says about health. Unknown words get no color rather than a wrong one.
 pub fn tone_of(status: str) -> Tone {
@@ -474,4 +546,30 @@ pub fn mask_secret(yaml: str) -> str {
         drop_below = .Some(n)
     }
     out.to_str() ?? ""
+}
+
+/// The cell under the column called `name`, or nothing when the server sent no such column.
+pub fn named(cols: Vec<Col>, cells: Vec<str>, name: str) -> str {
+    let i = cols.find_index({ c => c.name == name }) ?? cells.len()
+    if i < cells.len() { cells[i].clone() } else { "" }
+}
+
+/// `1/2` as its two numbers.
+pub fn pair(text: str) -> (u64, u64) {
+    let f = text.split("/")
+    if f.len() == 2 { (std.num.parse_u64(f[0]) ?? 0, std.num.parse_u64(f[1]) ?? 0) } else { (0, 0) }
+}
+
+/// Health of a whole row, for the overview. Each kind says it in its own columns.
+pub fn health(cols: Vec<Col>, cells: Vec<str>) -> Tone {
+    let status = tone_of(named(cols, cells, "Status"))
+    let (have, want) = pair(named(cols, cells, "Ready"))
+    if status is .Ok && have < want { return .Busy }
+    if !(status is .None) { return status }
+    if want > 0 { return if have >= want { .Ok } else { .Busy } }
+    let desired = std.num.parse_u64(named(cols, cells, "Desired")) ?? 0
+    if desired > 0 { return if (std.num.parse_u64(named(cols, cells, "Ready")) ?? 0) >= desired { .Ok } else { .Busy } }
+    let (done, all) = pair(named(cols, cells, "Completions"))
+    if all > 0 { return if done >= all { .Done } else { .Busy } }
+    if named(cols, cells, "Suspend") == "False" { .Ok } else { .None }
 }

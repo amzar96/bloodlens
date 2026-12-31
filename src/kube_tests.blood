@@ -71,3 +71,24 @@ test "discovery adds custom kinds once and skips what can't be watched" {
     merge_discovery(doc, mut ks)?
     assert ks.len() == n + 1 && ks[n].version == "v1" && ks[n].section == .Custom && ks[n].namespaced
 }
+
+test "a row's health comes from the columns its kind has" {
+    let col = cols_named(["Name", "Ready", "Status"])
+    assert health(col, ["a", "1/1", "Running"]) is .Ok
+    assert health(col, ["a", "0/1", "Running"]) is .Busy
+    assert health(col, ["a", "0/1", "Completed"]) is .Done
+    assert health(col, ["a", "0/1", "ImagePullBackOff"]) is .Bad
+    let deploy = cols_named(["Name", "Ready"])
+    assert health(deploy, ["a", "2/3"]) is .Busy && health(deploy, ["a", "0/0"]) is .None
+    let set = cols_named(["Name", "Desired", "Current", "Ready"])
+    assert health(set, ["a", "2", "2", "2"]) is .Ok && health(set, ["a", "0", "0", "0"]) is .None
+    assert health(cols_named(["Name", "Completions"]), ["a", "1/1"]) is .Done
+    assert health(cols_named(["Name", "Suspend"]), ["a", "False"]) is .Ok
+}
+
+fn cols_named(names: [str]) -> Vec<Col> { let out: Vec<Col> = []; for n in names { out.push(Col { name: n.clone(), wide: false }) }; out }
+
+test "a cluster's initials" {
+    assert initials("prod-eu") == "PE" && initials("minikube") == "MI" && initials("") == "?"
+    assert initials("arn:aws:eks:ap-southeast-1:111122223333:cluster/pay-uat") == "PU"
+}

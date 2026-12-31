@@ -7,8 +7,9 @@
 namespace bloodlens
 
 pub enum Cmd {
-    LoadContexts
-    Connect { ctx: str }
+    /// Reads the contexts of one kubeconfig file, or of kubectl's default when `file` is empty.
+    LoadContexts { file: str }
+    Connect { at: Target }
     Disconnect
     /// Lists and then watches a collection, as tables.
     Watch { id: u64, path: str }
@@ -23,11 +24,11 @@ pub enum Cmd {
 }
 
 pub enum Ev {
-    Contexts(Contexts)
-    ContextsFailed(str)
+    Contexts { file: str, found: Contexts }
+    ContextsFailed { file: str, why: str }
     /// The cluster itself has answered.
-    Connected { ctx: str, ms: u64 }
-    ConnectFailed { ctx: str, why: str }
+    Connected { at: Target, ms: u64 }
+    ConnectFailed { at: Target, why: str }
     Kinds(Vec<Kind>)
     /// A page of a list. `first` replaces what was there; `last` means the watch is starting.
     Page { id: u64, page: Page, first: bool, last: bool }
@@ -193,7 +194,7 @@ const GUARD: str = r#"umask 077; d=$1; shift; mkdir "$d" || exit 1; "$@" & p=$!;
 
 priv struct Proxy {
     child: std.sys.IoChild
-    ctx: str
+    at: Target
     sock: str
     started: u64
     ready: bool = false
@@ -215,7 +216,7 @@ priv struct Core {
     next_own: u64 = OWN_ID
 }
 
-priv linear struct JobArg { id: u64, cmd: std.sys.Command, input: str, out: Out }
+priv linear struct JobArg { id: u64, file: str, cmd: std.sys.Command, input: str, out: Out }
 
 priv fn engine_main(move seat: Seat)
     needs { std.sys.Poll, std.sys.Threads, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
@@ -231,17 +232,17 @@ priv fn engine_main(move seat: Seat)
         while cmds.try_recv() is .Ok(cmd) {
             match move cmd {
                 .Quit => running = false
-                .LoadContexts => {
-                    let c = kubectl(st.env, ["config", "view", "-o", "json"])
-                    start_job(mut jobs, 0, move c, "", out)
+                .LoadContexts { file } => {
+                    let args: Vec<str> = ["config", "view", "-o", "json"]
+                    if !file.is_empty() { args.push("--kubeconfig=$file") }
+                    start_job(mut jobs, 0, file, kubectl(st.env, args), "", out)
                 }
                 .Run { id, args, input } => {
-                    let full: Vec<str> = []
-                    if st.proxy.len() > 0 { full.push("--context=${st.proxy[0].ctx}") }
+                    let full: Vec<str> = if st.proxy.len() > 0 { st.proxy[0].at.args() } else { [] }
                     for a in args { full.push(a.clone()) }
-                    start_job(mut jobs, id, kubectl(st.env, full), input, out)
+                    start_job(mut jobs, id, "", kubectl(st.env, full), input, out)
                 }
-                .Connect { ctx } => { close_all(mut st, mut poller); connect(mut st, ctx, out) }
+                .Connect { at } => { close_all(mut st, mut poller); connect(mut st, at, out) }
                 .Disconnect => close_all(mut st, mut poller)
                 .Watch { id, path } => open(mut st, mut poller, Stream { id, what: .List, path, accept: TABLE_ACCEPT }, out)
                 .Get { id, path, accept } => open(mut st, mut poller, Stream { id, what: .Doc, path, accept }, out)
@@ -259,9 +260,9 @@ priv fn engine_main(move seat: Seat)
         retry_due(mut st, mut poller, out)
         if st.lost {
             st.lost = false
-            let ctx = if st.proxy.len() > 0 && st.proxy[0].ready { st.proxy[0].ctx.clone() } else { "" }
+            let at = if st.proxy.len() > 0 && st.proxy[0].ready { st.proxy[0].at.clone() } else { Target {} }
             // The app lists afresh when it hears `Connected` again.
-            if !ctx.is_empty() { close_all(mut st, mut poller); connect(mut st, ctx, out) }
+            if !at.name.is_empty() { close_all(mut st, mut poller); connect(mut st, at, out) }
         }
         reap(mut jobs, false)
     }
@@ -298,10 +299,10 @@ priv fn kubectl(env: Vec<str>, args: [str]) -> std.sys.Command {
     cmd
 }
 
-priv fn start_job(mut jobs: Vec<std.sys.Thread<()>>, id: u64, move cmd: std.sys.Command, input: str, out: Out)
+priv fn start_job(mut jobs: Vec<std.sys.Thread<()>>, id: u64, file: str, move cmd: std.sys.Command, input: str, out: Out)
     needs { std.sys.Threads, std.sys.Process, std.os.Libc }
 {
-    match std.sys.Thread.spawn(JobArg { id, cmd: move cmd, input: input.clone(), out: out.share() }, { move a => run_job(move a) }) {
+    match std.sys.Thread.spawn(JobArg { id, file: file.clone(), cmd: move cmd, input: input.clone(), out: out.share() }, { move a => run_job(move a) }) {
         .Ok(t) => jobs.push_linear(move t)
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg, .. } = move e
@@ -313,7 +314,7 @@ priv fn start_job(mut jobs: Vec<std.sys.Thread<()>>, id: u64, move cmd: std.sys.
 }
 
 priv fn run_job(move a: JobArg) needs { std.sys.Process, std.os.Libc } {
-    let JobArg { id, cmd, input, out } = move a
+    let JobArg { id, file, cmd, input, out } = move a
     let (ok, text) = try {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
         if !input.is_empty() { child.write_all(input) catch { std.sys.IoError { .. } => () } }
@@ -323,9 +324,10 @@ priv fn run_job(move a: JobArg) needs { std.sys.Process, std.os.Libc } {
         (ok, if ok { res.stdout.clone() } else if res.timed_out { "kubectl took too long" } else { res.stderr.trim().clone() })
     } catch { std.sys.IoError { kind, .. } => (false, "couldn't run kubectl: ${kind.message()}") }
     if id != 0 { out.send(.Ran { id, ok, out: move text }) }
-    else if !ok { out.send(.ContextsFailed(move text)) }
+    else if !ok { out.send(.ContextsFailed { file, why: move text }) }
     else {
-        try { out.send(.Contexts(parse_contexts(text)?)) } catch { std.json.Bad { .. } => out.send(.ContextsFailed("kubectl printed a config this app can't read")) }
+        try { let found = parse_contexts(text)?; out.send(.Contexts { file: file.clone(), found: move found }) }
+            catch { std.json.Bad { .. } => out.send(.ContextsFailed { file: file.clone(), why: "kubectl printed a config this app can't read" }) }
     }
     out.release()
 }
@@ -342,21 +344,21 @@ priv fn reap(mut jobs: Vec<std.sys.Thread<()>>, all: bool) {
 
 // Proxy --------------------------------------------------------------------------------------------
 
-priv fn connect(mut st: Core, ctx: str, out: Out) needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
+priv fn connect(mut st: Core, at: Target, out: Out) needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
     st.generation += 1
     let dir = "${st.dir}-${st.generation}"
     let sock = "$dir/k.sock"
-    if sock.len() > std.os.UNIX_PATH_MAX { out.send(.ConnectFailed { ctx: ctx.clone(), why: "the temporary folder's path is too long for a socket" }); return }
+    if sock.len() > std.os.UNIX_PATH_MAX { out.send(.ConnectFailed { at: at.clone(), why: "the temporary folder's path is too long for a socket" }); return }
     let cmd = std.sys.command("/bin/sh")
-    for a in ["-c", GUARD, "bloodlens", dir, "kubectl", "proxy", "--unix-socket=$sock", "--context=$ctx",
-        "--reject-methods=^(POST|PUT|PATCH|DELETE|CONNECT)$$"] { cmd.args.push(a.clone()) }
+    for a in ["-c", GUARD, "bloodlens", dir, "kubectl", "proxy", "--unix-socket=$sock", "--reject-methods=^(POST|PUT|PATCH|DELETE|CONNECT)$$"] { cmd.args.push(a.clone()) }
+    for a in at.args() { cmd.args.push(a.clone()) }
     cmd.env = .Some(st.env.clone())
     let opts = std.sys.SpawnOptions { own_group: true, ..std.sys.SpawnOptions.piped() }
     try {
         let child = std.sys.spawn_io(cmd, opts)?
         st.kinds = builtin_kinds()
-        st.proxy.push_linear(Proxy { child: move child, ctx: ctx.clone(), sock, started: std.sys.Clock.now() })
-    } catch { std.sys.IoError { kind, .. } => out.send(.ConnectFailed { ctx: ctx.clone(), why: "couldn't start kubectl: ${kind.message()}" }) }
+        st.proxy.push_linear(Proxy { child: move child, at: at.clone(), sock, started: std.sys.Clock.now() })
+    } catch { std.sys.IoError { kind, .. } => out.send(.ConnectFailed { at: at.clone(), why: "couldn't start kubectl: ${kind.message()}" }) }
 }
 
 /// Drains the proxy's error output, and notices when its socket starts to answer.
@@ -397,9 +399,9 @@ priv fn open_own(mut st: Core, mut poller: std.sys.Poller, what: What, path: str
 priv fn give_up(mut st: Core, mut poller: std.sys.Poller, why: str, out: Out)
     needs { std.sys.Poll, std.sys.Net, std.sys.Process, std.os.Libc }
 {
-    let ctx = if st.proxy.len() > 0 { st.proxy[0].ctx.clone() } else { "" }
+    let at = if st.proxy.len() > 0 { st.proxy[0].at.clone() } else { Target {} }
     close_all(mut st, mut poller)
-    out.send(.ConnectFailed { ctx, why: why.clone() })
+    out.send(.ConnectFailed { at, why: why.clone() })
 }
 
 priv fn close_all(mut st: Core, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Process } {
@@ -642,7 +644,7 @@ priv fn finish(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
             drop_stream(mut st, i, mut poller)
             if st.proxy.len() == 0 { return }
             st.proxy[0].proven = true
-            out.send(.Connected { ctx: st.proxy[0].ctx.clone(), ms: (std.sys.Clock.now() - st.proxy[0].started) / 1_000_000 })
+            out.send(.Connected { at: st.proxy[0].at.clone(), ms: (std.sys.Clock.now() - st.proxy[0].started) / 1_000_000 })
             for path in ["/api", "/apis"] { open_own(mut st, mut poller, .Discovery, path, DISCOVERY_ACCEPT, out) }
         }
         .List => {

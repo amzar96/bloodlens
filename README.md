@@ -12,13 +12,26 @@ You need Blood 0.0.26 and `kubectl`.
 blood test
 ```
 
+## Clusters
+
+The first page lists every cluster in your kubeconfig. Click one to connect. If it can't be reached,
+you stay on this page and see why.
+
+- **Add kubeconfig** adds more files. Two files may use the same context name.
+- The strip on the left holds pinned clusters. A cluster is pinned the first time it connects.
+- **All clusters** at the top left takes you back. The connection stays open until you disconnect.
+
+Only add kubeconfig files you trust: a kubeconfig can name a program that `kubectl` runs to sign in.
+
 ## Keys
 
 | Key | Does |
 |---|---|
 | ⌘K | Go to any kind, namespace or action |
-| ⌘[ | Back to the list of clusters (also the button at the top left) |
-| ⌘N, ⌘O | Switch namespace, switch cluster |
+| ⌘[ | Go to all clusters, and back |
+| ⌘O | On the clusters page: add kubeconfig files |
+| ⌘N, ⌘O | In a cluster: switch namespace, switch cluster |
+| Right-click a row | Everything you can do to it |
 | /, ⌘F | Filter. Every word must match |
 | ↑ ↓ or j k, Enter, Esc | Move, open, close |
 | o, y, l, s, e | Overview, YAML, logs, shell, edit |
@@ -33,6 +46,8 @@ blood test
 - Every cluster starts read-only. Delete, edit, scale, restart and shell work only after you unlock,
   and the lock returns when you switch cluster or quit.
 - Secret values are hidden until you ask for them, and dropped when you close the panel.
+- The app remembers file paths and pinned names in `~/Library/Application Support/Bloodlens/settings.tsv`.
+  It never copies or changes a kubeconfig.
 - The proxy stops when the app stops, even after a crash.
 
 ## Limits

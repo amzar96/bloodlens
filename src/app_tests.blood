@@ -4,11 +4,15 @@ fn row(uid: str, name: str, status: str) -> Row {
     Row { uid: uid.clone(), ns: "shop", name: name.clone(), created: 1, cells: [name.clone(), status.clone()], hay: "$name shop ${lower(status)}" }
 }
 
+fn at(name: str) -> Target { Target { name: name.clone() } }
+
 /// Connected to a test cluster, with three pods listed.
 fn ready() -> App {
     let s = App { mono: 5, wall: 100 }
-    s.update(.GoContext("test"))
-    s.apply(.Connected { ctx: "test", ms: 1 })
+    s.update(.Go(at("test")))
+    s.apply(.Connected { at: at("test"), ms: 1 })
+    // The overview comes first; these tests are about the table.
+    s.update(.Kind(0))
     let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Status", wide: false }]
     let rows: Vec<Row> = [row("1", "web-10", "Running"), row("2", "web-9", "Pending"), row("3", "db", "Running")]
     s.apply(.Page { id: s.table, page: Page { cols: move cols, rows: move rows, rv: "1" }, first: true, last: true })
@@ -54,19 +58,19 @@ test "events of a stream that was replaced are ignored" {
 
 test "the cluster opens only after it answers, and a failure stays on the list" {
     let s = App {}
-    s.update(.GoContext("down"))
+    s.update(.Go(at("down")))
     assert s.phase is .Connecting
-    s.apply(.ConnectFailed { ctx: "down", why: "dial tcp: i/o timeout" })
+    s.apply(.ConnectFailed { at: at("down"), why: "dial tcp: i/o timeout" })
     assert s.phase is .Picking && s.ctx_error.contains("VPN") && s.ctx_error.contains("i/o timeout")
     // Cancelled: a late answer opens nothing.
-    s.update(.GoContext("slow"))
+    s.update(.Go(at("slow")))
     s.update(.Back)
     assert s.phase is .Picking && has_leave(s)
-    s.apply(.Connected { ctx: "slow", ms: 1 })
+    s.apply(.Connected { at: at("slow"), ms: 1 })
     assert s.phase is .Picking
     // A late failure of one cluster doesn't end the attempt at another.
-    s.update(.GoContext("b"))
-    s.apply(.ConnectFailed { ctx: "slow", why: "x" })
+    s.update(.Go(at("b")))
+    s.apply(.ConnectFailed { at: at("slow"), why: "x" })
     assert s.phase is .Connecting
 }
 
@@ -139,7 +143,7 @@ test "nothing is changed while locked, and a new cluster locks again" {
     assert runs(s) == 1
     let last = s.out[s.out.len() - 1].clone()
     if last is .Run { args, .. } { assert std.text.join(args, " ") == "delete --wait=false pods/db --namespace=shop" } else { assert false }
-    s.update(.GoContext("prod"))
+    s.update(.Go(at("prod")))
     assert !s.unlocked && s.sel.is_empty() && s.rows.len() == 0
 }
 
@@ -206,4 +210,57 @@ test "every screen draws, and a thousand rows draw only what shows" {
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         assert w.node_count() > 20
     }
+}
+
+fn found(names: [str]) -> Contexts {
+    let out = Contexts { current: "b" }
+    for n in names { out.items.push(Context { name: n.clone(), cluster: "", server: "https://$n", ns: "" }) }
+    out
+}
+
+test "kubeconfig files add up, narrow the list and go away again" {
+    let s = App {}
+    s.restore(Settings { files: ["/k/extra"] })
+    s.apply(.Contexts { file: "", found: found(["a", "b"]) })
+    // The file's current context is the one picked.
+    assert s.clusters().len() == 2 && s.pick == 1
+    s.apply(.Contexts { file: "/k/extra", found: found(["a", "c"]) })
+    assert s.clusters().len() == 4 && s.pick == 1
+    s.update(.Only(.Some(1)))
+    assert s.clusters().len() == 2
+    // Two files may use one name for different clusters.
+    s.update(.Pick(0))
+    assert s.at == Target { file: "/k/extra", name: "a" }
+    assert s.at.args() == ["--kubeconfig=/k/extra", "--context=a"]
+    s.apply(.Connected { at: at("a"), ms: 1 })
+    assert s.phase is .Connecting
+    s.update(.RemoveFile(1))
+    assert s.phase is .Picking && s.clusters().len() == 2 && s.settings().files.len() == 0
+}
+
+test "the list of clusters covers a connection without closing it" {
+    let s = ready()
+    s.update(.Home)
+    assert s.at_home() && s.phase is .Connected
+    s.update(.Go(at("test")))
+    assert !s.at_home() && s.rows.len() == 3 && s.out.len() == 0
+}
+
+test "the overview counts each object once as it changes" {
+    let s = App {}
+    s.update(.Go(at("t")))
+    s.apply(.Connected { at: at("t"), ms: 1 })
+    let id = s.gauges[0].id
+    let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Status", wide: false }]
+    s.apply(.Page { id, page: Page { cols: move cols, rows: [row("1", "a", "Running"), row("2", "b", "Pending")] }, first: true, last: true })
+    s.apply(.Changes { id, items: change(.Modified, row("2", "b", "CrashLoopBackOff")) })
+    assert s.gauges[0].counts == [1, 0, 1, 0, 0]
+    s.apply(.Changes { id, items: change(.Deleted, row("1", "a", "Running")) })
+    assert s.gauges[0].counts == [0, 0, 1, 0, 0] && s.gauges[0].total() == 1
+}
+
+test "settings survive a round trip" {
+    let kept = Settings { files: ["/k/my file"], pins: [Target { file: "/k/my file", name: "prod" }, at("dev")] }
+    let back = parse_settings(print_settings(kept))
+    assert back.files == ["/k/my file"] && back.pins == kept.pins
 }

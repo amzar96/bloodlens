@@ -1,0 +1,70 @@
+/// Draws the real window without a screen, then uses a mouse on it.
+namespace bloodlens
+
+fn on_msg(mut s: App, move msg: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { s.update(move msg); c }
+
+/// Middle of the node at `path`, from the root down.
+fn middle(w: ui.Scene<Msg>, path: ui.Id) -> (f32, f32) {
+    let .Some(i) = w.slab.shown.find(path) else { return (-1.0, -1.0) }
+    let r = w.slab.shown.presented[i]
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn show(mut w: ui.Scene<Msg>, mut s: App) {
+    // The scene redraws after a message, as the window does when the engine answers.
+    ui.dispatch_with(mut w, mut s, Msg.Tick, draw, on_msg)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+fn click(mut w: ui.Scene<Msg>, mut s: App, path: ui.Id) {
+    show(mut w, mut s)
+    let (x, y) = middle(w, path)
+    assert x > 0.0 && y > 0.0
+    w.input_with(mut s, ui.Input.Move { x, y }, draw, on_msg)
+    w.input_with(mut s, ui.Input.Down { x, y }, draw, on_msg)
+    w.input_with(mut s, ui.Input.Up { x, y }, draw, on_msg)
+}
+
+test "a mouse can pin, open and leave a cluster" {
+    let s = App {}
+    s.apply(.Contexts { file: "", found: found(["a", "b"]) })
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let page = ui.key("root").child("home")
+    // The pin is inside the row, and must not open the cluster as well.
+    click(mut w, mut s, page.child("mid").child("list").index(0).child("pin"))
+    assert s.pinned(at("a")) && s.phase is .Picking
+    click(mut w, mut s, page.child("mid").child("list").index(1))
+    assert s.phase is .Connecting && s.at == at("b")
+    s.apply(.Connected { at: at("b"), ms: 1 })
+    assert !s.at_home()
+    click(mut w, mut s, ui.key("root").child("main").child("side").child("up").child("back"))
+    assert s.at_home() && s.phase is .Connected
+}
+
+test "a wheel over the table scrolls it the way the Mac says" {
+    let s = ready()
+    s.h = 160.0
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 160.0)
+    show(mut w, mut s)
+    let list = middle(w, ui.key("root").child("main").child("mid").child("rows"))
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: -20 * 16, t_ns: 1 }
+    let .Some(e) = ev.input(list.0, list.1) else { assert false; return }
+    w.input_with(mut s, e, draw, on_msg)
+    assert s.y > 0.0
+}
+
+test "every hint of the details panel stays inside the window" {
+    let s = ready()
+    s.update(.Row(0))
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    // Let the panel finish sliding in.
+    for i in 1..60 { show(mut w, mut s); w.input_with(mut s, ui.Input.Tick { now_ns: i * 16_000_000 }, draw, on_msg) }
+    show(mut w, mut s)
+    let bar = ui.key("root").child("main").child("drawer").child("d").child("t").child("tools")
+    for key in ["ed", "de", "x"] {
+        let .Some(i) = w.slab.shown.find(bar.child(key).child("tip").child("b")) else { assert false; return }
+        let r = w.slab.shown.presented[i]
+        assert r.x > LEFT_W && r.x + r.w <= 1280.0
+    }
+}

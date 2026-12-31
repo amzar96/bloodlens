@@ -4,7 +4,10 @@ namespace bloodlens
 
 pub const ROW_H: f32 = 30.0
 pub const LINE_H: f32 = 18.0
+/// The strip of cluster badges, then the sidebar.
+pub const RAIL_W: f32 = 60.0
 pub const SIDE_W: f32 = 216.0
+pub const LEFT_W: f32 = RAIL_W + SIDE_W
 pub const TEXT_PT: f32 = 11.5
 pub const TOP_H: f32 = 52.0
 pub const HEAD_H: f32 = 28.0
@@ -17,6 +20,8 @@ pub const FLASH_NS: u64 = 900_000_000
 const LOG_KEEP: u64 = 20_000
 /// The namespace list has a stream of its own, open for as long as the connection.
 const NS_ID: u64 = 1
+/// Warnings kept for the overview.
+const WARN_KEEP: u64 = 100
 
 @derive(Copy, Eq, Show)
 pub enum Phase { Picking, Connecting, Connected }
@@ -25,7 +30,7 @@ pub enum Phase { Picking, Connecting, Connected }
 pub enum Tab { Overview, Yaml, Logs, Term }
 
 @derive(Copy, Eq, Show)
-pub enum Pal { Closed, All, Namespaces, Contexts }
+pub enum Pal { Closed, All, Namespaces, Contexts, Actions }
 
 /// A change that waits for a yes.
 @derive(Copy, Eq, Show)
@@ -37,6 +42,19 @@ pub enum Msg {
     PickMove(i64)
     Pick(u64)
     Connect
+    /// Shows the list of clusters. The connection stays open behind it.
+    Home
+    FindCluster(str)
+    /// Lists only the clusters of one kubeconfig file.
+    Only(Option<u64>)
+    /// Asks for kubeconfig files to add.
+    AddFiles
+    Added(Vec<str>)
+    RemoveFile(u64)
+    Reload
+    Pin(Target)
+    /// The health of every workload, on one page.
+    Overview
     Kind(u64)
     Fold(u64)
     Filter(str)
@@ -46,6 +64,8 @@ pub enum Msg {
     Wheel(f32)
     Move(i64)
     Row(u64)
+    /// Everything that can be done to a row.
+    Menu(u64)
     Open
     Back
     /// Close the details, whatever has the keyboard.
@@ -62,8 +82,8 @@ pub enum Msg {
     PalRun(u64)
     PalEnter
     Namespace(str)
-    GoContext(str)
-    /// Back to the list of clusters, which also cancels an attempt to connect.
+    Go(Target)
+    /// Closes the connection, or cancels an attempt to make one.
     Leave
     Ask(Ask)
     Replicas(i64)
@@ -71,6 +91,30 @@ pub enum Msg {
     Lock
     Quit
 }
+
+/// A kubeconfig file and the clusters in it. The first one, with no path, is kubectl's own choice.
+pub struct Source { path: str = "", items: Vec<Context> = [], ready: bool = false, error: str = "" }
+
+/// How many objects of one kind are in each state.
+pub struct Gauge {
+    kind: u64
+    id: u64
+    ready: bool = false
+    error: str = ""
+    cols: Vec<Col> = []
+    tones: Map<str, Tone> = Map.new()
+    /// Per `TONES`.
+    counts: [u64; 5] = [0, 0, 0, 0, 0]
+}
+
+fn Gauge.set(mut g: Gauge, uid: str, tone: Option<Tone>) {
+    if g.tones.lookup_str(uid) is .Some(t) { g.counts[t.index()] -= 1 }
+    match tone {
+        .Some(t) => { g.counts[t.index()] += 1; g.tones.insert(uid.clone(), t) }
+        .None => { let _ = g.tones.remove(uid) }
+    }
+}
+pub fn Gauge.total(g: Gauge) -> u64 { g.tones.len() }
 
 pub struct Hit { label: str, hint: str, act: Msg }
 
@@ -122,19 +166,33 @@ pub struct App {
     mono: u64 = 0
 
     phase: Phase = .Picking
-    contexts: Vec<Context> = []
-    contexts_ready: bool = false
+    sources: Vec<Source> = [Source {}]
+    pins: Vec<Target> = []
+    /// The list of clusters covers an open connection.
+    home: bool = false
+    find_cluster: str = ""
+    only: Option<u64> = .None
+    /// Position in `clusters()`.
     pick: u64 = 0
     /// Bring the picked cluster into view.
     pick_moved: bool = false
-    ctx: str = ""
+    at: Target = Target {}
     ctx_error: str = ""
+    /// The cluster that `ctx_error` is about.
+    failed: Target = Target {}
     connect_ms: u64 = 0
 
     kinds: Vec<Kind> = []
     kind: u64 = 0
     /// Closed sidebar sections, one per `SECTIONS`.
-    folded: [bool; 7] = [false, false, false, false, true, true, true]
+    folded: [bool; 8] = [false, false, false, false, true, true, true, true]
+    /// The overview shows instead of a table.
+    over: bool = false
+    gauges: Vec<Gauge> = []
+    warns_id: u64 = 0
+    warn_cols: Vec<Col> = []
+    /// Newest last.
+    warns: Vec<Row> = []
     ns: str = ""
     namespaces: Vec<str> = []
 
@@ -197,6 +255,10 @@ pub struct App {
     /// For the main loop to act on.
     out: Vec<Cmd> = []
     clip: str = ""
+    /// Open the file picker.
+    ask_files: bool = false
+    /// Settings changed.
+    save: bool = false
     term_start: Vec<str> = []
     term_stop: bool = false
     /// The terminal's program has ended.
@@ -208,7 +270,7 @@ pub struct App {
 }
 
 @derive(Copy, Eq)
-pub enum Focus { Keep, Clear, Filter, Palette, Term }
+pub enum Focus { Keep, Clear, Filter, Clusters, Palette, Term }
 
 priv fn App.id(mut s: App) -> u64 { s.next_id += 1; s.next_id }
 
@@ -225,14 +287,55 @@ pub fn App.selected_at(s: App) -> Option<u64> {
 pub fn App.current_kind(s: App) -> Kind { s.kinds[s.kind].clone() }
 
 pub const PICK_H: f32 = 46.0
-pub fn App.picker_h(s: App) -> f32 { std.num.min(s.contexts.len().to_f32() * PICK_H + 12.0, std.num.max(s.h - 260.0, 120.0)) }
+pub fn App.picker_h(s: App) -> f32 { std.num.max(s.h - TOP_H - HEAD_H - FOOT_H, 0.0) }
+
+pub fn App.at_home(s: App) -> bool { s.home || !(s.phase is .Connected) }
+
+/// The clusters that show, as a source and a place in it.
+pub fn App.clusters(s: App) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let want = lower(s.find_cluster.trim())
+    for f in 0..s.sources.len() {
+        if s.only is .Some(o) { if o != f { continue } }
+        for i in 0..s.sources[f].items.len() {
+            let c = s.sources[f].items[i].clone()
+            if want.is_empty() || lower("${c.name} ${c.server}").contains(want) { out.push((f, i)) }
+        }
+    }
+    out
+}
+pub fn App.target(s: App, at: (u64, u64)) -> Target { Target { file: s.sources[at.0].path.clone(), name: s.sources[at.0].items[at.1].name.clone() } }
+pub fn App.pinned(s: App, t: Target) -> bool { s.pins.find_index({ p => p == t }) is .Some(_) }
+
+priv fn App.pick_target(mut s: App, t: Target) {
+    let all = s.clusters()
+    for i in 0..all.len() { if s.target(all[i]) == t { s.pick = i; s.pick_moved = true; return } }
+}
+
+priv fn App.read_source(mut s: App, i: u64) {
+    s.sources[i].ready = false
+    s.out.push(.LoadContexts { file: s.sources[i].path.clone() })
+}
+
+/// Starts from what was remembered, and asks for every file's clusters.
+pub fn App.restore(mut s: App, move kept: Settings) {
+    s.pins = kept.pins.clone()
+    for f in kept.files { s.sources.push(Source { path: f.clone() }) }
+    for i in 0..s.sources.len() { s.read_source(i) }
+}
+
+pub fn App.settings(s: App) -> Settings {
+    let out = Settings { pins: s.pins.clone() }
+    for f in s.sources { if !f.path.is_empty() { out.files.push(f.path.clone()) } }
+    out
+}
 pub fn App.list_h(s: App) -> f32 { std.num.max(s.h - TOP_H - HEAD_H - FOOT_H, 0.0) }
 pub fn App.text_h(s: App) -> f32 {
     let chips = if s.tab is .Logs && s.containers.len() > 1 { CHIPS_H } else { 0.0 }
     std.num.max(s.h - TOP_H - TABS_H - chips, 0.0)
 }
 /// Width of the open drawer.
-pub fn drawer_w(total: f32) -> f32 { std.num.max(420.0, (total - SIDE_W) * 0.48) }
+pub fn drawer_w(total: f32) -> f32 { std.num.max(420.0, (total - LEFT_W) * 0.48) }
 priv fn App.across(s: App) -> u64 { std.num.max(((drawer_w(s.w) - 33.0) / (s.cell_w * TEXT_PT / TERM_PT)).to_u64(), 20) }
 
 priv fn clamp(x: f32, lo: f32, hi: f32) -> f32 { std.num.max(lo, std.num.min(x, std.num.max(lo, hi))) }
@@ -243,7 +346,7 @@ priv fn App.clamp_y(mut s: App) {
 
 pub fn App.text_max(s: App) -> f32 { std.num.max(s.text.rows.len().to_f32() * LINE_H + 8.0 - s.text_h(), 0.0) }
 
-priv fn App.say(mut s: App, text: str, bad: bool) {
+pub fn App.say(mut s: App, text: str, bad: bool) {
     s.toast = text.clone()
     s.toast_bad = bad
     s.toast_until = s.mono + if bad { 8_000_000_000 } else { 3_000_000_000 }
@@ -251,11 +354,14 @@ priv fn App.say(mut s: App, text: str, bad: bool) {
 
 // Table --------------------------------------------------------------------------------------------
 
-/// Lists the current kind afresh.
+/// Fetches what the page shows: the overview, or the current kind's table.
 priv fn App.load(mut s: App) {
     if s.table != 0 { s.out.push(.Stop { id: s.table }) }
+    s.table = 0
+    for g in s.gauges { s.out.push(.Stop { id: g.id }) }
+    if s.warns_id != 0 { s.out.push(.Stop { id: s.warns_id }) }
+    s.gauges.clear(); s.warns.clear(); s.warns_id = 0
     s.close_drawer()
-    s.table = s.id()
     s.rows.clear(); s.by_uid.clear(); s.shown.clear(); s.cols.clear(); s.wants.clear()
     s.loading = true
     s.left = 0
@@ -264,8 +370,40 @@ priv fn App.load(mut s: App) {
     s.desc = false
     s.y = 0.0
     s.sel = ""
+    if s.over {
+        for i in 0..s.kinds.len() {
+            if s.kinds[i].section != .Workloads { continue }
+            let id = s.id()
+            s.gauges.push(Gauge { kind: i, id })
+            s.out.push(.Watch { id, path: s.kinds[i].path(s.ns, "") })
+        }
+        s.warns_id = s.id()
+        let base = if s.ns.is_empty() { "/api/v1/events" } else { "/api/v1/namespaces/${url_escape(s.ns)}/events" }
+        s.out.push(.Watch { id: s.warns_id, path: "$base?fieldSelector=type%3DWarning" })
+        return
+    }
+    s.table = s.id()
     let path = s.kinds[s.kind].path(s.ns, "")
     s.out.push(.Watch { id: s.table, path })
+}
+
+/// Rows of the overview's streams. False when `id` is none of them.
+priv fn App.tally(mut s: App, id: u64, verb: Verb, rows: Vec<Row>) -> bool {
+    if id != 0 && id == s.warns_id {
+        for r in rows {
+            // A warning that happens again moves to the end.
+            s.warns.retain({ w => w.uid != r.uid })
+            if !(verb is .Deleted) { s.warns.push(r.clone()) }
+        }
+        if s.warns.len() > WARN_KEEP { s.warns.drop_front(s.warns.len() - WARN_KEEP) }
+        return true
+    }
+    let .Some(g) = s.gauges.find_index({ g => g.id == id }) else { return false }
+    for r in rows {
+        let tone = if verb is .Deleted { Option<Tone>.None } else { Option<Tone>.Some(health(s.gauges[g].cols, r.cells)) }
+        s.gauges[g].set(r.uid, tone)
+    }
+    true
 }
 
 priv fn App.put(mut s: App, move row: Row) {
@@ -416,23 +554,44 @@ pub fn parse_containers(body: str) -> Vec<str> {
 
 pub fn App.apply(mut s: App, move ev: Ev) {
     match move ev {
-        .Contexts(c) => {
-            s.contexts_ready = true
-            let keep = if !s.ctx.is_empty() { s.ctx.clone() } else if s.pick < s.contexts.len() { s.contexts[s.pick].name.clone() } else { c.current.clone() }
-            s.pick = c.items.find_index({ x => x.name == keep }) ?? 0
-            s.pick_moved = true
-            s.contexts = c.items.clone()
+        .Contexts { file, found } => {
+            let .Some(i) = s.sources.find_index({ f => f.path == file }) else { return }
+            let first = !s.sources[i].ready && s.sources[i].items.len() == 0
+            // Reading a file again must not move the selection to another cluster.
+            let all = s.clusters()
+            let keep = if s.pick < all.len() { s.target(all[s.pick]) } else { Target {} }
+            s.sources[i].items = found.items.clone()
+            s.sources[i].ready = true
+            s.sources[i].error = ""
+            if !(s.phase is .Picking) { keep = s.at.clone() }
+            else if first && i == 0 { keep = Target { file: "", name: found.current.clone() } }
+            s.pick = std.num.min(s.pick, std.num.max(s.clusters().len(), 1) - 1)
+            s.pick_target(keep)
         }
-        .ContextsFailed(why) => { s.contexts_ready = true; s.ctx_error = move why }
-        .Connected { ctx, ms } => {
+        .ContextsFailed { file, why } => {
+            let .Some(i) = s.sources.find_index({ f => f.path == file }) else { return }
+            s.sources[i].ready = true
+            s.sources[i].items.clear()
+            s.sources[i].error = move why
+        }
+        .Connected { at, ms } => {
             // An answer to an attempt that was cancelled.
-            if s.phase is .Picking || ctx != s.ctx { return }
+            if s.phase is .Picking || at != s.at { return }
+            if s.phase is .Connecting {
+                s.home = false
+                s.over = true
+                if !s.pinned(at) { s.pins.push(at.clone()); s.save = true }
+            }
             s.phase = .Connected
             s.connect_ms = ms
             s.out.push(.Watch { id: NS_ID, path: "/api/v1/namespaces" })
             s.load()
         }
-        .ConnectFailed { ctx, why } => if !(s.phase is .Picking) && ctx == s.ctx { s.leave(); s.ctx_error = "Couldn't connect to $ctx. ${advice(why)}" }
+        .ConnectFailed { at, why } => if !(s.phase is .Picking) && at == s.at {
+            s.leave()
+            s.failed = at.clone()
+            s.ctx_error = "Couldn't connect to ${at.name}. ${advice(why)}"
+        }
         .Kinds(kinds) => {
             // New kinds come after the known ones, so indexes stay valid.
             s.kinds = move kinds
@@ -444,6 +603,14 @@ pub fn App.apply(mut s: App, move ev: Ev) {
             } else if id == s.events_id {
                 if first { s.events.clear(); s.event_cols = page.cols.clone() }
                 for r in page.rows { s.events.push(event_line(s.event_cols, r)) }
+            } else if id == s.warns_id {
+                if first { s.warn_cols = page.cols.clone(); s.warns.clear() }
+                let _ = s.tally(id, .Added, page.rows)
+                if last { s.warns.sort_by({ a, b => a.created.cmp(b.created) }) }
+            } else if s.gauges.find_index({ g => g.id == id }) is .Some(g) {
+                if first { let kind = s.gauges[g].kind; s.gauges[g] = Gauge { kind, id, cols: page.cols.clone() } }
+                s.gauges[g].ready = last
+                let _ = s.tally(id, .Added, page.rows)
             } else if id == s.table {
                 if first { s.cols = page.cols.clone(); s.fresh.clear(); s.relisting = s.rows.len() > 0 }
                 s.left = page.remaining
@@ -472,7 +639,9 @@ pub fn App.apply(mut s: App, move ev: Ev) {
                 s.namespaces.sort_by({ a, b => a.cmp(b) })
             } else if id == s.events_id {
                 for c in items { for r in c.page.rows { s.events.push(event_line(s.event_cols, r)) } }
-            } else if id == s.table {
+            } else if id != s.table {
+                for c in items { if !s.tally(id, c.verb, c.page.rows) { break } }
+            } else {
                 for c in mut items { for r in mut c.page.rows {
                     if c.verb is .Deleted { s.remove(r.uid); continue }
                     let row = std.mem.take(mut r)
@@ -510,6 +679,7 @@ pub fn App.apply(mut s: App, move ev: Ev) {
         }
         .Failed { id, message, .. } => {
             if id == s.table { s.error = move message; s.loading = false }
+            else if s.gauges.find_index({ g => g.id == id }) is .Some(g) { s.gauges[g].error = move message }
             else if id == s.text_id || id == s.containers_id { s.text_loading = false; s.text_error = move message }
         }
         .Ended { .. } => ()
@@ -534,9 +704,14 @@ priv fn event_line(cols: Vec<Col>, r: Row) -> str {
 priv fn App.find(mut s: App) {
     let all: Vec<Hit> = []
     if s.pal is .Contexts {
-        for c in s.contexts { all.push(Hit { label: c.name.clone(), hint: "Context", act: .GoContext(c.name.clone()) }) }
+        for f in 0..s.sources.len() { for i in 0..s.sources[f].items.len() {
+            let c = s.sources[f].items[i].clone()
+            all.push(Hit { label: c.name.clone(), hint: c.server.clone(), act: .Go(s.target((f, i))) })
+        } }
+        all.push(Hit { label: "Show all clusters", hint: "⌘[", act: .Home })
+        all.push(Hit { label: "Disconnect", hint: s.at.name.clone(), act: .Leave })
     } else {
-        if s.pal is .All {
+        if s.pal is .All || s.pal is .Actions {
             if s.selected() is .Some(r) {
                 let k = s.current_kind()
                 let name = s.rows[r].name.clone()
@@ -545,16 +720,26 @@ priv fn App.find(mut s: App) {
                 if k.can_scale() { all.push(Hit { label: "Scale $name", hint: "Action", act: .Ask(.Scale) }) }
                 if k.can_restart() { all.push(Hit { label: "Restart $name", hint: "Action", act: .Ask(.Restart) }) }
                 all.push(Hit { label: "Delete $name", hint: "⌘⌫", act: .Ask(.Delete) })
+                if s.pal is .Actions {
+                    all.push(Hit { label: "Show its YAML", hint: "Y", act: .Show(.Yaml) })
+                    if s.has_logs() { all.push(Hit { label: "Show its logs", hint: "L", act: .Show(.Logs) }) }
+                    all.push(Hit { label: "Copy its name", hint: "⌘C", act: .Copy })
+                }
             }
+        }
+        if s.pal is .All {
+            all.push(Hit { label: "Overview", hint: "Cluster", act: .Overview })
             for i in 0..s.kinds.len() {
                 let hint = if s.kinds[i].group.is_empty() { "core" } else { s.kinds[i].group.clone() }
-                all.push(Hit { label: "${s.kinds[i].kind}s", hint, act: .Kind(i) })
+                all.push(Hit { label: plural(s.kinds[i].kind), hint, act: .Kind(i) })
             }
-            all.push(Hit { label: "Switch context", hint: "Cluster", act: .OpenPal(.Contexts) })
+            all.push(Hit { label: "Switch cluster", hint: "⌘O", act: .OpenPal(.Contexts) })
             all.push(Hit { label: if s.unlocked { "Lock changes" } else { "Unlock changes" }, hint: "Security", act: if s.unlocked { .Lock } else { .Ask(.Unlock) } })
         }
-        all.push(Hit { label: "All namespaces", hint: "Namespace", act: .Namespace("") })
-        for n in s.namespaces { all.push(Hit { label: n.clone(), hint: "Namespace", act: .Namespace(n.clone()) }) }
+        if !(s.pal is .Actions) {
+            all.push(Hit { label: "All namespaces", hint: "Namespace", act: .Namespace("") })
+            for n in s.namespaces { all.push(Hit { label: n.clone(), hint: "Namespace", act: .Namespace(n.clone()) }) }
+        }
     }
     s.pal_sel = 0
     if s.query.trim().is_empty() { s.hits = move all; return }
@@ -594,20 +779,50 @@ pub fn App.update(mut s: App, move msg: Msg) {
             if s.pane is .Some(_) { s.term_in(.Resize { width_pt: drawer_w(w) - 1.0, height_pt: s.text_h() }) }
         }
 
-        .PickMove(d) => { s.pick = step(s.pick, d, s.contexts.len()); s.pick_moved = true }
+        .PickMove(d) => { s.pick = step(s.pick, d, s.clusters().len()); s.pick_moved = true }
         .Pick(i) => { s.pick = i; s.update(.Connect) }
-        .Connect => if s.pick < s.contexts.len() { let c = s.contexts[s.pick].name.clone(); s.update(.GoContext(move c)) }
-        .GoContext(c) => {
-            s.leave()
-            s.ctx = move c
-            s.pick = s.contexts.find_index({ x => x.name == s.ctx }) ?? s.pick
-            s.phase = .Connecting
-            s.out.push(.Connect { ctx: s.ctx.clone() })
+        .Connect => { let all = s.clusters(); if s.pick < all.len() { let t = s.target(all[s.pick]); s.update(.Go(move t)) } }
+        .Home => { s.pal = .Closed; s.focus = .Clear; if s.phase is .Connected { s.home = !s.home; s.pick_target(s.at.clone()) } }
+        .FindCluster(q) => { s.find_cluster = move q; s.pick = 0; s.pick_moved = true }
+        .Only(f) => { s.only = f; s.pick = 0; s.pick_moved = true }
+        .AddFiles => s.ask_files = true
+        .Added(paths) => for p in paths {
+            if s.sources.find_index({ f => f.path == p }) is .Some(i) { s.read_source(i); continue }
+            s.sources.push(Source { path: p.clone() })
+            s.read_source(s.sources.len() - 1)
+            s.only = .Some(s.sources.len() - 1)
+            s.pick = 0
+            s.save = true
         }
-        .Leave => if !(s.phase is .Picking) { s.leave(); s.out.push(.Disconnect); s.out.push(.LoadContexts) }
+        // Only the app's own list changes: the file on disk is never touched.
+        .RemoveFile(i) => if i > 0 && i < s.sources.len() {
+            let gone = s.sources[i].path.clone()
+            if !(s.phase is .Picking) && s.at.file == gone { s.update(.Leave) }
+            let _ = s.sources.remove(i) catch { NotFound {} => return }
+            s.pins.retain({ p => p.file != gone })
+            s.only = .None
+            s.pick = 0
+            s.save = true
+        }
+        .Reload => for i in 0..s.sources.len() { s.read_source(i) }
+        .Pin(t) => {
+            if s.pinned(t) { s.pins.retain({ p => p != t }) } else { s.pins.push(move t) }
+            s.save = true
+        }
+        .Go(t) => {
+            // Already there: only uncover it, so nothing is fetched again.
+            if s.phase is .Connected && t == s.at { s.pal = .Closed; s.home = false; s.focus = .Clear; return }
+            s.leave()
+            s.at = move t
+            s.pick_target(s.at.clone())
+            s.phase = .Connecting
+            s.out.push(.Connect { at: s.at.clone() })
+        }
+        .Leave => if !(s.phase is .Picking) { s.leave(); s.out.push(.Disconnect) }
+        .Overview => { s.pal = .Closed; s.focus = .Clear; s.filter = ""; s.over = true; s.load() }
 
         .Kind(i) => if i < s.kinds.len() {
-            s.pal = .Closed; s.focus = .Clear; s.kind = i; s.filter = ""
+            s.pal = .Closed; s.focus = .Clear; s.over = false; s.kind = i; s.filter = ""
             for n in 0..SECTIONS.len() { if SECTIONS[n] == s.kinds[i].section { s.folded[n] = false } }
             s.load()
         }
@@ -618,7 +833,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
         }
 
         .Filter(f) => { s.filter = move f; s.y = 0.0; s.arrange() }
-        .FocusFilter => s.focus = .Filter
+        .FocusFilter => s.focus = if s.at_home() { .Clusters } else { .Filter }
         .Sort(c) => {
             if s.sort == .Some(c) { if s.desc { s.sort = .None; s.desc = false } else { s.desc = true } }
             else { s.sort = .Some(c); s.desc = false }
@@ -637,6 +852,10 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.sel = s.rows[r].uid.clone()
             s.reopen()
         }
+        .Menu(r) => if r < s.rows.len() {
+            if s.rows[r].uid != s.sel { s.close_drawer(); s.sel = s.rows[r].uid.clone() }
+            s.update(.OpenPal(.Actions))
+        }
         .Open => {
             // The filter may have hidden the selected row, or none may be selected yet.
             if s.selected_at() is .None { s.update(.Move(0)) }
@@ -647,6 +866,10 @@ pub fn App.update(mut s: App, move msg: Msg) {
             else if !(s.pal is .Closed) { s.pal = .Closed; s.focus = .Clear }
             else if s.open { s.close_drawer() }
             else if s.phase is .Connecting { s.update(.Leave) }
+            else if s.at_home() {
+                s.focus = .Clear
+                if !s.find_cluster.is_empty() { s.update(.FindCluster("")) } else { s.home = false }
+            }
             else if !s.filter.is_empty() { s.filter = ""; s.focus = .Clear; s.arrange() }
             else { s.focus = .Clear }
         }
@@ -666,7 +889,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
         }
 
         .OpenPal(p) => {
-            if !(s.phase is .Connected) { return }
+            if s.at_home() { return }
             s.pal = p; s.query = ""; s.ask = .None; s.focus = .Palette
             s.find()
         }
@@ -704,7 +927,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.ask = .None
             match a {
                 .None | .Shell | .Edit => ()
-                .Unlock => { s.unlocked = true; s.say("Changes unlocked for ${s.ctx}", false); if !(s.after is .None) { s.update(.Ask(s.after)) } }
+                .Unlock => { s.unlocked = true; s.say("Changes unlocked for ${s.at.name}", false); if !(s.after is .None) { s.update(.Ask(s.after)) } }
                 .Delete => s.run(["delete", "--wait=false"], "Deleting...")
                 .Restart => s.run(["rollout", "restart"], "Restarting...")
                 .Scale => s.run(["scale", "--replicas=${s.replicas}"], "Scaling to ${s.replicas}...")
@@ -727,7 +950,8 @@ priv fn App.open_term(mut s: App, what: Ask) {
     s.stop_text()
     s.open = true
     s.tab = .Term
-    let args: Vec<str> = ["kubectl", "--context=${s.ctx}"]
+    let args: Vec<str> = ["kubectl"]
+    for a in s.at.args() { args.push(a.clone()) }
     if !s.rows[i].ns.is_empty() { args.push("--namespace=${s.rows[i].ns}") }
     if what is .Shell {
         args.push("exec"); args.push("-it"); args.push(s.rows[i].name.clone())
@@ -783,8 +1007,13 @@ priv fn App.leave(mut s: App) {
     s.focus = .Clear
     s.phase = .Picking
     s.pick_moved = true
-    s.ctx = ""
+    s.at = Target {}
+    s.failed = Target {}
     s.ctx_error = ""
+    s.home = false
+    s.over = false
+    s.gauges.clear(); s.warns.clear()
+    s.warns_id = 0
     s.unlocked = false
     s.kinds = builtin_kinds()
     s.kind = 0
