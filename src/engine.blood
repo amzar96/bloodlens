@@ -170,7 +170,7 @@ priv fn engine_drop_seat(move s: Seat) needs { std.sys.Poll } {
 
 /// The environment for kubectl. An app opened from Finder gets a bare PATH, without the places
 /// where kubectl and login helpers such as `aws` live, so those are added at the end.
-priv fn child_env() -> Vec<str> needs { std.sys.Env } {
+pub fn child_env() -> Vec<str> needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
     let out: Vec<str> = []
     let path = "/usr/bin:/bin:/usr/sbin:/sbin"

@@ -4,10 +4,13 @@ namespace bloodlens
 
 pub const ROW_H: f32 = 30.0
 pub const LINE_H: f32 = 18.0
+pub const SIDE_W: f32 = 216.0
+pub const TEXT_PT: f32 = 11.5
 pub const TOP_H: f32 = 52.0
 pub const HEAD_H: f32 = 28.0
 pub const FOOT_H: f32 = 26.0
-pub const TABS_H: f32 = 96.0
+pub const TABS_H: f32 = 44.0
+pub const CHIPS_H: f32 = 36.0
 /// How long a changed row stays marked.
 pub const FLASH_NS: u64 = 900_000_000
 /// Log lines kept. Older ones are dropped.
@@ -19,14 +22,14 @@ const NS_ID: u64 = 1
 pub enum Phase { Picking, Connecting, Connected }
 
 @derive(Copy, Eq, Show)
-pub enum Tab { Overview, Yaml, Logs }
+pub enum Tab { Overview, Yaml, Logs, Term }
 
 @derive(Copy, Eq, Show)
 pub enum Pal { Closed, All, Namespaces, Contexts }
 
 /// A change that waits for a yes.
 @derive(Copy, Eq, Show)
-pub enum Ask { None, Unlock, Delete, Restart, Scale }
+pub enum Ask { None, Unlock, Delete, Restart, Scale, Shell, Edit }
 
 pub enum Msg {
     Tick
@@ -45,8 +48,11 @@ pub enum Msg {
     Row(u64)
     Open
     Back
+    /// Close the details, whatever has the keyboard.
+    Shut
     Show(Tab)
-    TextWheel(f32, f32)
+    TextWheel(f32)
+    Term(ui.terminal.PaneInput)
     Container(u64)
     Reveal
     Copy
@@ -69,10 +75,40 @@ pub struct Hit { label: str, hint: str, act: Msg }
 /// Scrollable lines of plain text: a document or a log.
 pub struct Text {
     lines: Vec<str> = []
+    /// What shows, one per row on screen: a long line takes several.
+    rows: Vec<Piece> = []
+    /// Characters across.
+    across: u64 = 80
     y: f32 = 0.0
-    x: f32 = 0.0
     /// Stick to the end as lines arrive.
     follow: bool = false
+}
+
+/// Bytes `from..to` of a line.
+@derive(Copy, Eq, Show)
+pub struct Piece { line: u64, from: u64, to: u64 }
+
+/// Cuts `s` every `across` characters, never inside one.
+pub fn wrap(s: str, line: u64, across: u64, mut out: Vec<Piece>) {
+    let b: [u8] = s
+    let from: u64 = 0
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] >= 128 && b[i] < 192 { continue }
+        if n == across { out.push(Piece { line, from, to: i }); from = i; n = 0 }
+        n += 1
+    }
+    out.push(Piece { line, from, to: b.len() })
+}
+
+fn Text.push(mut t: Text, move line: str) {
+    wrap(line, t.lines.len(), t.across, mut t.rows)
+    t.lines.push(move line)
+}
+
+fn Text.rewrap(mut t: Text) {
+    t.rows.clear()
+    for i in 0..t.lines.len() { wrap(t.lines[i], i, t.across, mut t.rows) }
 }
 
 pub struct App {
@@ -139,20 +175,34 @@ pub struct App {
 
     unlocked: bool = false
     ask: Ask = .None
+    /// What to go on with once changes are unlocked.
+    after: Ask = .None
     replicas: i64 = 1
     toast: str = ""
     toast_bad: bool = false
     toast_until: u64 = 0
 
+    /// Size of a character in the monospace font, measured once the window is open.
+    cell_w: f32 = 7.4
+    cell_h: f32 = 16.0
+    /// Screen of the terminal tab.
+    pane: Option<ui.terminal.PaneState> = .None
+
     /// For the main loop to act on.
     out: Vec<Cmd> = []
     clip: str = ""
+    term_start: Vec<str> = []
+    term_stop: bool = false
+    /// The terminal's program has ended.
+    term_over: bool = false
+    term_tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    term_size: Option<vt.GridSize> = .None
     /// Move the keyboard to the filter, the palette, or away from both.
     focus: Focus = .Keep
 }
 
 @derive(Copy, Eq)
-pub enum Focus { Keep, Clear, Filter, Palette }
+pub enum Focus { Keep, Clear, Filter, Palette, Term }
 
 priv fn App.id(mut s: App) -> u64 { s.next_id += 1; s.next_id }
 
@@ -169,7 +219,13 @@ pub fn App.selected_at(s: App) -> Option<u64> {
 pub fn App.current_kind(s: App) -> Kind { s.kinds[s.kind].clone() }
 
 pub fn App.list_h(s: App) -> f32 { std.num.max(s.h - TOP_H - HEAD_H - FOOT_H, 0.0) }
-pub fn App.text_h(s: App) -> f32 { std.num.max(s.h - TOP_H - TABS_H, 0.0) }
+pub fn App.text_h(s: App) -> f32 {
+    let chips = if s.tab is .Logs && s.containers.len() > 1 { CHIPS_H } else { 0.0 }
+    std.num.max(s.h - TOP_H - TABS_H - chips, 0.0)
+}
+/// Width of the open drawer.
+pub fn drawer_w(total: f32) -> f32 { std.num.max(420.0, (total - SIDE_W) * 0.48) }
+priv fn App.across(s: App) -> u64 { std.num.max(((drawer_w(s.w) - 33.0) / (s.cell_w * TEXT_PT / TERM_PT)).to_u64(), 20) }
 
 priv fn clamp(x: f32, lo: f32, hi: f32) -> f32 { std.num.max(lo, std.num.min(x, std.num.max(lo, hi))) }
 
@@ -177,7 +233,7 @@ priv fn App.clamp_y(mut s: App) {
     s.y = clamp(s.y, 0.0, s.shown.len().to_f32() * ROW_H - s.list_h())
 }
 
-pub fn App.text_max(s: App) -> f32 { std.num.max(s.text.lines.len().to_f32() * LINE_H + 16.0 - s.text_h(), 0.0) }
+pub fn App.text_max(s: App) -> f32 { std.num.max(s.text.rows.len().to_f32() * LINE_H + 8.0 - s.text_h(), 0.0) }
 
 priv fn App.say(mut s: App, text: str, bad: bool) {
     s.toast = text.clone()
@@ -271,7 +327,8 @@ priv fn App.keep_selected_visible(mut s: App) {
 priv fn App.stop_text(mut s: App) {
     for id in [s.text_id, s.events_id, s.containers_id] { if id != 0 { s.out.push(.Stop { id }) } }
     s.text_id = 0; s.events_id = 0; s.containers_id = 0
-    s.text = Text {}
+    s.text = Text { across: s.across() }
+    if s.pane is .Some(_) { s.term_stop = true; s.pane = .None }
     s.text_loading = false
     s.text_error = ""
 }
@@ -305,6 +362,7 @@ priv fn App.load_tab(mut s: App) {
             s.text_loading = true
             s.out.push(.Get { id: s.text_id, path: k.path(ns, name), accept: YAML_ACCEPT })
         }
+        .Term => ()
         .Logs => {
             if s.containers.len() == 0 {
                 s.containers_id = s.id()
@@ -324,7 +382,8 @@ priv fn App.show_yaml(mut s: App) {
     let secret = s.kinds[s.kind].resource == "secrets" && !s.reveal
     let body = if secret { mask_secret(s.raw) } else { s.raw.clone() }
     s.text.lines.clear()
-    for l in body.lines() { s.text.lines.push(clean_line(l)) }
+    s.text.rows.clear()
+    for l in body.lines() { s.text.push(clean_line(l)) }
 }
 
 /// Names of a pod's containers, the ones that start first last.
@@ -415,11 +474,14 @@ pub fn App.apply(mut s: App, move ev: Ev) {
             }
         }
         .Lines { id, lines } => if id == s.text_id {
-            for l in lines { s.text.lines.push(l.clone()) }
+            for l in lines { s.text.push(l.clone()) }
             if s.text.lines.len() > LOG_KEEP + 2000 {
                 let cut = s.text.lines.len() - LOG_KEEP
+                let before = s.text.rows.len()
                 s.text.lines.drop_front(cut)
-                if !s.text.follow { s.text.y = std.num.max(s.text.y - cut.to_f32() * LINE_H, 0.0) }
+                s.text.rewrap()
+                // Rows left the top: keep the ones being read in place.
+                if !s.text.follow { s.text.y = std.num.max(s.text.y - (before - s.text.rows.len()).to_f32() * LINE_H, 0.0) }
             }
             if s.text.follow { s.text.y = s.text_max() }
         }
@@ -493,7 +555,12 @@ priv fn App.run(mut s: App, verb: [str], done: str) {
 pub fn App.update(mut s: App, move msg: Msg) {
     match move msg {
         .Tick => if s.toast_until != 0 && s.mono > s.toast_until { s.toast_until = 0 }
-        .Sized(w, h) => { s.w = w; s.h = h; s.clamp_y() }
+        .Sized(w, h) => {
+            s.w = w; s.h = h; s.clamp_y()
+            if s.across() != s.text.across { s.text.across = s.across(); s.text.rewrap() }
+            s.text.y = if s.text.follow { s.text_max() } else { std.num.min(s.text.y, s.text_max()) }
+            if s.pane is .Some(_) { s.term_in(.Resize { width_pt: drawer_w(w) - 1.0, height_pt: s.text_h() }) }
+        }
 
         .PickMove(d) => s.pick = step(s.pick, d, s.contexts.len())
         .Pick(i) => { s.pick = i; s.update(.Connect) }
@@ -551,7 +618,11 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.sel = s.rows[r].uid.clone()
             s.reopen()
         }
-        .Open => if s.selected() is .Some(_) { s.reopen() } else { s.update(.Move(0)) }
+        .Open => {
+            // The filter may have hidden the selected row, or none may be selected yet.
+            if s.selected_at() is .None { s.update(.Move(0)) }
+            if s.selected_at() is .Some(_) { s.focus = .Clear; s.reopen() }
+        }
         .Back => {
             if !(s.ask is .None) { s.ask = .None }
             else if !(s.pal is .Closed) { s.pal = .Closed; s.focus = .Clear }
@@ -559,16 +630,17 @@ pub fn App.update(mut s: App, move msg: Msg) {
             else if !s.filter.is_empty() { s.filter = ""; s.focus = .Clear; s.arrange() }
             else { s.focus = .Clear }
         }
-        .Show(t) => if s.open && !(t is .Logs && !s.has_logs()) { s.tab = t; s.load_tab() }
-        .TextWheel(dx, dy) => {
+        .Shut => { s.close_drawer(); s.focus = .Clear }
+        .Show(t) => if t is .Term { s.update(.Ask(.Shell)) } else if s.open && !(t is .Logs && !s.has_logs()) { s.tab = t; s.load_tab() }
+        .TextWheel(dy) => {
             s.text.y = clamp(s.text.y - dy, 0.0, s.text_max())
-            s.text.x = std.num.max(s.text.x - dx, 0.0)
             if s.tab is .Logs { s.text.follow = s.text.y >= s.text_max() - 1.0 }
         }
+        .Term(e) => s.term_in(e)
         .Container(i) => { s.container = i; s.load_tab() }
         .Reveal => { s.reveal = !s.reveal; s.show_yaml() }
         .Copy => {
-            s.clip = if s.open && !(s.tab is .Overview) { std.text.join(s.text.lines, "\n") }
+            s.clip = if s.open && (s.tab is .Yaml || s.tab is .Logs) { std.text.join(s.text.lines, "\n") }
                 else if s.selected() is .Some(i) { s.rows[i].name.clone() } else { "" }
             if !s.clip.is_empty() { s.say("Copied", false) }
         }
@@ -591,31 +663,84 @@ pub fn App.update(mut s: App, move msg: Msg) {
         .Ask(a) => {
             s.pal = .Closed
             s.focus = .Clear
+            s.after = .None
             if a is .Unlock { s.ask = a; return }
             let .Some(i) = s.selected() else { return }
             let k = s.current_kind()
-            if (a is .Scale && !k.can_scale()) || (a is .Restart && !k.can_restart()) { return }
+            if (a is .Scale && !k.can_scale()) || (a is .Restart && !k.can_restart()) || (a is .Shell && !s.has_logs()) { return }
             // `Ready` reads `2/3`: the second number is the goal.
             if s.cols.find_index({ c => c.name == "Ready" }) is .Some(c) {
                 let f = cell(s.rows[i], c).split("/")
                 if f.len() == 2 { s.replicas = (std.num.parse_u64(f[1]) ?? 1).to_i64() }
             }
             s.ask = if s.unlocked { a } else { .Unlock }
+            if !s.unlocked { s.after = a }
+            // Opening a terminal changes nothing yet, so once unlocked it needs no second yes.
+            if s.unlocked && (a is .Shell || a is .Edit) { s.ask = .None; s.open_term(a) }
         }
         .Replicas(d) => s.replicas = std.num.max(s.replicas + d, 0)
         .Yes => {
             let a = s.ask
             s.ask = .None
             match a {
-                .None => ()
-                .Unlock => { s.unlocked = true; s.say("Changes unlocked for ${s.ctx}", false) }
+                .None | .Shell | .Edit => ()
+                .Unlock => { s.unlocked = true; s.say("Changes unlocked for ${s.ctx}", false); if !(s.after is .None) { s.update(.Ask(s.after)) } }
                 .Delete => s.run(["delete", "--wait=false"], "Deleting...")
                 .Restart => s.run(["rollout", "restart"], "Restarting...")
                 .Scale => s.run(["scale", "--replicas=${s.replicas}"], "Scaling to ${s.replicas}...")
             }
         }
-        .Lock => { s.unlocked = false; s.say("Changes locked", false) }
+        .Lock => {
+            // An open shell or editor could still change things.
+            if s.pane is .Some(_) { s.close_drawer() }
+            s.unlocked = false
+            s.say("Changes locked", false)
+        }
         .Quit => ()
+    }
+}
+
+/// Runs `kubectl exec` or `kubectl edit` for the selected object in the terminal tab.
+priv fn App.open_term(mut s: App, what: Ask) {
+    let .Some(i) = s.selected() else { return }
+    if !s.unlocked { s.say("Changes are locked", true); return }
+    s.stop_text()
+    s.open = true
+    s.tab = .Term
+    let args: Vec<str> = ["kubectl", "--context=${s.ctx}"]
+    if !s.rows[i].ns.is_empty() { args.push("--namespace=${s.rows[i].ns}") }
+    if what is .Shell {
+        args.push("exec"); args.push("-it"); args.push(s.rows[i].name.clone())
+        if s.container < s.containers.len() { args.push("--container=${s.containers[s.container]}") }
+        for a in ["--", "sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"] { args.push(a.clone()) }
+    } else {
+        args.push("edit")
+        args.push("${s.kinds[s.kind].arg()}/${s.rows[i].name}")
+    }
+    s.term_start = move args
+    s.term_over = false
+    s.pane = .Some(new_pane(s.cell_w, s.cell_h, drawer_w(s.w) - 1.0, s.text_h()))
+    s.focus = .Term
+}
+
+/// Feeds one input to the terminal.
+fn App.term_in(mut s: App, e: ui.terminal.PaneInput) {
+    let acts: Vec<ui.terminal.PaneAction> = []
+    match move s.pane {
+        .Some(p) => { let q = move p; q.handle_input(e, s.mono, mut acts); s.pane = .Some(move q) }
+        .None => s.pane = .None
+    }
+    s.term_do(move acts)
+}
+
+pub fn App.term_do(mut s: App, move acts: Vec<ui.terminal.PaneAction>) {
+    for a in acts {
+        match a {
+            .SendBytes(b) => s.term_tx.push_bytes(b.view_of())
+            .ResizePty { size, .. } => s.term_size = .Some(size)
+            // Only the user's own copy: a program in a pod may not write to the clipboard.
+            _ => ()
+        }
     }
 }
 

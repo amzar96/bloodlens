@@ -1,0 +1,89 @@
+/// The embedded terminal, for a shell in a pod and for `kubectl edit`.
+namespace bloodlens
+
+const TERM_PT: f32 = 12.0
+
+/// A running terminal program. The screen it draws is `App.pane`.
+pub linear struct Session { tty: ui.terminal.LocalSession, fd: i32 }
+
+pub fn Session.start(args: [str], size: vt.GridSize, env: [str]) -> Session
+    needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError }
+{
+    let path: Vec<(str, str)> = []
+    for kv in env { if kv.starts_with("PATH=") { path.push(("PATH", kv[5..kv.len()].clone())) } }
+    let tty = ui.terminal.LocalSession.spawn_with_env("/usr/bin/env", args, std.sys.Env.var("HOME") ?? "/", size, path)?
+    let fd = tty.wait_handle().as_raw_fd() ?? -1
+    Session { tty: move tty, fd }
+}
+
+pub fn Session.stop(move t: Session) needs { pty.PtySys, std.os.Libc } {
+    let Session { tty, .. } = move t
+    let _ = tty.kill_and_close()
+}
+
+/// Shows what the program printed. False once it has ended.
+pub fn Session.read(mut t: Session, mut pane: ui.terminal.PaneState, now: u64, mut acts: Vec<ui.terminal.PaneAction>) -> bool
+    needs { pty.PtySys, std.os.Libc }
+{
+    let buf = std.bytes.Bytes.new()
+    let live = true
+    // Bounded, so a program that floods its output can't hold up a frame.
+    for _ in 0..8 {
+        let got = try { t.tty.poll_read(mut buf)? } catch { std.sys.IoError { .. } => ui.terminal.PollRead.Eof }
+        if got is .Ready(_) { continue }
+        if got is .Eof { live = false }
+        break
+    }
+    if buf.len() > 0 { pane.feed(buf.view_of(), now, mut acts) }
+    live
+}
+
+pub fn Session.write(mut t: Session, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {
+    let _ = t.tty.send(bytes) catch { std.sys.IoError { .. } => 0 }
+}
+
+pub fn Session.resize(t: Session, size: vt.GridSize) needs { pty.PtySys } {
+    t.tty.resize(size, .None) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn new_pane(cell_w: f32, cell_h: f32, w: f32, h: f32) -> ui.terminal.PaneState {
+    let m = ui.terminal.CellMetrics { cell_w, cell_h, ..ui.terminal.CellMetrics.default_mono() }
+    let size = m.grid_for(w, h)
+    let p = ui.terminal.PaneState.with_platform(size.rows, size.cols, .Dark, .MacOs)
+    p.set_metrics(m, TERM_PT)
+    p
+}
+
+/// Turns a window event into terminal input. None leaves the event to the app, as for Cmd+K.
+pub fn term_input(e: ui.InputEvent, pane: ui.terminal.PaneState) -> Option<ui.terminal.PaneInput> {
+    let mods = vt.KeyMods { shift: e.mods.shift, alt: e.mods.opt, ctrl: e.mods.ctrl, super_key: e.mods.cmd }
+    let (col, row) = pane.metrics.hit_cell(e.x, e.y, pane.term.size())
+    match e.kind {
+        .Key { key, repeat } => {
+            if e.mods.cmd {
+                return match key { .Char { ch } => if ch == 'c' && pane.selection is .Some(_) { .Some(.Copy) } else { .None }, _ => .None }
+            }
+            let k: vt.Key = match key {
+                .Tab => .Tab, .Enter => .Enter, .Escape => .Escape, .Backspace => .Backspace, .Space => .Char(32)
+                .Insert => .Insert, .Delete => .Delete, .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown
+                .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down, .F { n } => .F(n), .Char { ch } => .Char(ch)
+                _ => return .None
+            }
+            .Some(.Key(vt.KeyEvent { key: k, mods, action: if repeat { .Repeat } else { .Press } }))
+        }
+        .Text { text } => .Some(.Commit { text: text.clone(), composed: false })
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        .Down { button, clicks } => if button is .Left {
+            .Some(.PointerDown { button: .Left, col, row, x_pt: e.x, y_pt: e.y, clicks: if clicks >= 3 { .Triple } else if clicks == 2 { .Double } else { .Single }, mods })
+        } else { .None }
+        .Move => .Some(.PointerMove { col, row, x_pt: e.x, y_pt: e.y, mods })
+        .Up { button } => if button is .Left { .Some(.PointerUp { button: .Left, col, row, x_pt: e.x, y_pt: e.y, mods }) } else { .None }
+        .Wheel { dy, precise, .. } => {
+            let lines = if precise { dy / pane.metrics.cell_h } else { dy }
+            let n = if lines > 0.0 && lines < 1.0 { 1.0 } else if lines < 0.0 && lines > -1.0 { -1.0 } else { lines }
+            .Some(.Scroll { delta_lines: n.to_i64(), mods, col, row, x_pt: e.x, y_pt: e.y })
+        }
+        _ => .None
+    }
+}

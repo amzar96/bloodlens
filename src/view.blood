@@ -1,8 +1,6 @@
 /// Draws the app. Nothing here changes state.
 namespace bloodlens
 
-const SIDE_W: f32 = 216.0
-
 fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 fn canvas() -> ui.Color { rgb(0x101013) }
 fn panel() -> ui.Color { rgb(0x17171b) }
@@ -40,7 +38,12 @@ fn cut(mut v: ui.View<Msg>, text: str, w: f32, f: ui.Font) -> str {
     if full <= w { return text.clone() }
     let keep = (text.len().to_f32() * std.num.max(w - 12.0, 0.0) / full).to_u64()
     let b: [u8] = text
-    while keep > 0 && keep < b.len() && b[keep] >= 128 && b[keep] < 192 { keep -= 1 }
+    while keep > 0 {
+        while keep > 0 && keep < b.len() && b[keep] >= 128 && b[keep] < 192 { keep -= 1 }
+        // The estimate is off when the wide letters come first.
+        if v.measure_text(text[0..keep], f) + 12.0 <= w { break }
+        keep -= 1
+    }
     "${text[0..keep]}…"
 }
 
@@ -95,8 +98,7 @@ fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'o' }, cmd, .OpenPal(.Contexts))
     v.key(.Char { ch: 'f' }, cmd, .FocusFilter)
     v.key(.Char { ch: 'c' }, cmd, .Copy)
-    if !(s.ask is .None) { v.key(.Enter, none, .Yes); return }
-    if !(s.pal is .Closed) { return }
+    if !(s.ask is .None) || !(s.pal is .Closed) { return }
     v.key(.Char { ch: '/' }, none, .FocusFilter)
     v.key(.Down, none, .Move(1)); v.key(.Up, none, .Move(-1))
     v.key(.Char { ch: 'j' }, none, .Move(1)); v.key(.Char { ch: 'k' }, none, .Move(-1))
@@ -107,6 +109,8 @@ fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'o' }, none, .Show(.Overview))
     v.key(.Char { ch: 'y' }, none, .Show(.Yaml))
     v.key(.Char { ch: 'l' }, none, .Show(.Logs))
+    v.key(.Char { ch: 's' }, none, .Ask(.Shell))
+    v.key(.Char { ch: 'e' }, none, .Ask(.Edit))
     v.key(.Backspace, cmd, .Ask(.Delete))
 }
 
@@ -154,8 +158,7 @@ fn picker(s: App, mut v: ui.View<Msg>) {
 
 fn problem(mut v: ui.View<Msg>, key: str, text: str) {
     let st = v.style(ui.Style { bg: .Some(tone_color(.Bad).with_alpha(0.12)), color: .Some(tone_color(.Bad)), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0), font: font(12.5, ui.FACE_REGULAR), fade_enter: true })
-    v.text(key, text, st)
-    v.describe_live_polite()
+    v.row(key, ui.Box { style: st }) { mut v => v.text("t", text, v.style(ui.Style { color: .Some(tone_color(.Bad)), font: font(12.5, ui.FACE_REGULAR) })); v.describe_live_polite() }
 }
 
 // Main window --------------------------------------------------------------------------------------
@@ -185,8 +188,6 @@ fn main_view(s: App, mut v: ui.View<Msg>) {
         }
     }
 }
-
-pub fn drawer_w(total: f32) -> f32 { std.num.max(420.0, (total - SIDE_W) * 0.52) }
 
 fn sidebar(s: App, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(panel()), clip_children: true })
@@ -256,27 +257,25 @@ fn topbar(s: App, mut v: ui.View<Msg>, w: f32) {
     }
 }
 
-/// Each column's width: what it wants while there is room, else the widest ones give way.
+/// Each column's width, 0 for hidden. The name keeps up to 45% of the row, since it is what people
+/// look for. The rest follow in the server's order until the room runs out, the ones that
+/// `kubectl get -o wide` adds last.
 pub fn fit_cols(cols: Vec<Col>, wants: Vec<f32>, w: f32) -> Vec<f32> {
     let out: Vec<f32> = []
+    for _ in 0..cols.len() { out.push(0.0) }
+    if cols.len() == 0 || wants.len() != cols.len() { return out }
     let sum: f32 = 0.0
-    for i in 0..cols.len() { let x = if cols[i].wide || i >= wants.len() { 0.0 } else { wants[i] }; out.push(x); sum += x }
-    // Extra columns, as in `kubectl get -o wide`, show only where they fit whole.
-    for i in 0..cols.len() { if cols[i].wide && i < wants.len() && sum + wants[i] <= w { out[i] = wants[i]; sum += wants[i] } }
-    if sum <= w {
-        if out.len() > 0 { out[0] += std.num.min(w - sum, 160.0) }
-        return out
+    for i in 0..cols.len() { if !cols[i].wide { sum += wants[i] } }
+    out[0] = if sum <= w { wants[0] } else { std.num.min(wants[0], w * 0.45) }
+    let left = w - out[0]
+    for wide in [false, true] {
+        for i in 1..cols.len() {
+            if cols[i].wide != wide { continue }
+            if wants[i] <= left { out[i] = wants[i]; left -= wants[i] }
+            else { if !wide && left >= 80.0 { out[i] = left; left = 0.0 }; break }
+        }
     }
-    // Lower a common ceiling until the row fits.
-    let lo: f32 = 0.0
-    let hi: f32 = 420.0
-    for _ in 0..20 {
-        let mid = (lo + hi) / 2.0
-        let total: f32 = 0.0
-        for x in out { total += std.num.min(x, mid) }
-        if total > w { hi = mid } else { lo = mid }
-    }
-    for i in 0..out.len() { out[i] = std.num.min(out[i], lo) }
+    out[0] += std.num.min(std.num.max(left, 0.0), 160.0)
     out
 }
 
@@ -376,21 +375,22 @@ fn drawer(s: App, mut v: ui.View<Msg>, w: f32) {
                 v.text("a", name, title)
                 v.text("b", if s.rows[i].ns.is_empty() { k.kind.clone() } else { "${k.kind} in ${s.rows[i].ns}" }, sub)
             }
-            pill(mut v, "x", "Esc", false, .Back)
+            pill(mut v, "x", "Close", false, .Shut)
             v.describe_label("Close details")
         }
         v.row("tabs", ui.Box { h: .Fixed(43.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
             tab(s, mut v, "o", "Overview", .Overview)
             tab(s, mut v, "y", "YAML", .Yaml)
-            if s.has_logs() { tab(s, mut v, "l", "Logs", .Logs) }
+            if s.has_logs() { tab(s, mut v, "l", "Logs", .Logs); tab(s, mut v, "sh", "Shell", .Term) }
             v.spacer("s", .Fill, .Hug)
             if s.tab is .Yaml && k.resource == "secrets" { pill(mut v, "r", if s.reveal { "Hide values" } else { "Show values" }, false, .Reveal) }
+            pill(mut v, "ed", "Edit", false, .Ask(.Edit))
             if k.can_scale() { pill(mut v, "sc", "Scale", false, .Ask(.Scale)) }
             if k.can_restart() { pill(mut v, "re", "Restart", false, .Ask(.Restart)) }
             pill(mut v, "de", "Delete", false, .Ask(.Delete))
         }
         hair(mut v, "h")
-        if s.tab is .Overview { overview(s, mut v, i, w) } else { text_pane(s, mut v, w) }
+        match s.tab { .Overview => overview(s, mut v, i, w), .Term => terminal(s, mut v), _ => text_pane(s, mut v) }
     }
 }
 
@@ -432,10 +432,10 @@ fn overview(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
     }
 }
 
-fn text_pane(s: App, mut v: ui.View<Msg>, w: f32) {
+fn text_pane(s: App, mut v: ui.View<Msg>) {
     let logs = s.tab is .Logs
     if logs && s.containers.len() > 1 {
-        v.row("cs", ui.Box { h: .Hug, gap: 5.0, pad: ui.Insets { left: 16.0, top: 8.0 } }) { mut v =>
+        v.row("cs", ui.Box { h: .Fixed(CHIPS_H), gap: 5.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
             for i in 0..s.containers.len() { v.col_ix(i, ui.Box { w: .Hug }) { mut v => pill(mut v, "c", s.containers[i], i == s.container, .Container(i)) } }
         }
     }
@@ -445,43 +445,36 @@ fn text_pane(s: App, mut v: ui.View<Msg>, w: f32) {
         v.text("wait", if s.text_loading { "Loading..." } else if logs { "No log lines yet" } else { "" }, st)
         return
     }
-    let n = s.text.lines.len()
+    let n = s.text.rows.len()
     let first = std.num.min((s.text.y / LINE_H).to_u64(), n)
     let end = std.num.min(first + (s.text_h() / LINE_H).to_u64() + 2, n)
     let clip = v.style(ui.Style { clip_children: true })
-    let mono = font(11.5, ui.FACE_MONO)
-    let fits = ((w - 32.0) / std.num.max(v.measure_text("mmmmmmmmmm", mono) / 10.0, 1.0)).to_u64()
-    let from = (s.text.x / 7.0).to_u64()
     let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * LINE_H - s.text.y, sticky: .None, count: n }
     v.list("text", ui.Box { style: clip, h: .Fill }, at) { mut v =>
-        let plain = text_style(mut v, soft(), 11.5, ui.FACE_MONO)
-        let key = text_style(mut v, tone_color(.Done), 11.5, ui.FACE_MONO)
-        let bad = text_style(mut v, tone_color(.Bad), 11.5, ui.FACE_MONO)
+        let plain = text_style(mut v, soft(), TEXT_PT, ui.FACE_MONO)
+        let key = text_style(mut v, tone_color(.Done), TEXT_PT, ui.FACE_MONO)
+        let bad = text_style(mut v, tone_color(.Bad), TEXT_PT, ui.FACE_MONO)
         for i in first..end {
-            let t = window_of(s.text.lines[i], from, fits)
+            let p = s.text.rows[i]
+            let whole: view str = s.text.lines[p.line]
+            let t: view str = whole[p.from..p.to]
             v.row_ix(i, ui.Box { h: .Fixed(LINE_H), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-                let colon = if logs || from > 0 { 0 } else { yaml_key(t) }
+                let colon = if logs || p.from > 0 { 0 } else { yaml_key(t) }
                 if colon > 0 { v.text("k", t[0..colon], key); v.text("v", t[colon..t.len()], plain) }
-                else { v.text("v", t, if logs && looks_bad(t) { bad } else { plain }) }
+                else { v.text("v", t, if logs && looks_bad(whole) { bad } else { plain }) }
             }
         }
     }
-    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dx, dy, .. } => .Send(.TextWheel(dx, dy)), _ => .Pass } }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.TextWheel(dy)), _ => .Pass } }
 }
 
-/// `count` characters of `line`, starting at character `from`.
-pub fn window_of(line: str, from: u64, count: u64) -> str {
-    let b: [u8] = line
-    let start = b.len()
-    let end = b.len()
-    let n: u64 = 0
-    for i in 0..b.len() {
-        if b[i] >= 128 && b[i] < 192 { continue }
-        if n == from { start = i }
-        if n == from + count { end = i; break }
-        n += 1
-    }
-    line[start..end].clone()
+fn terminal(s: App, mut v: ui.View<Msg>) {
+    let .Some(p) = s.pane else { return }
+    let st = v.style(ui.Style { bg: .Some(rgb(0x0f1116)), clip_children: true })
+    v.col("term", ui.Box { style: st, h: .Fill }) { mut v => ui.terminal.view_pane(p, mut v) }
+    // Once the program has ended, keys go back to the app, so Escape closes the tab.
+    if s.term_over { return }
+    v.on_input() { move e => match term_input(e, p) { .Some(i) => .Send(.Term(move i)), .None => .Pass } }
 }
 
 /// Where the key of a YAML line ends, or 0.
@@ -509,7 +502,11 @@ fn scrim(mut v: ui.View<Msg>, key: str, top: f32, body: |mut ui.View<Msg>| -> ()
         v.on_click(.Back)
         v.col("at", ui.Box { h: .Fill, align: .Center }) { mut v =>
             v.spacer("s", .Fill, .Fixed(top))
-            v.col("card", ui.Box { style: card, w: .Fixed(560.0) }) { mut v => body(mut v) }
+            v.col("card", ui.Box { style: card, w: .Fixed(560.0) }) { mut v =>
+                // A modal shuts out the window's shortcuts, so it declares its own.
+                v.key(.Escape, ui.Mods {}, .Back)
+                body(mut v)
+            }
         }
     }
 }
@@ -518,7 +515,7 @@ fn palette(s: App, mut v: ui.View<Msg>) {
     scrim(mut v, "pal", std.num.max(s.h * 0.14, 40.0)) { mut v =>
         let hint = match s.pal { .Namespaces => "Go to a namespace", .Contexts => "Switch cluster", _ => "Go to a kind, namespace or action" }
         let field = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()), color: .Some(ink()), pad: ui.Insets.xy(18.0, 0.0), font: font(16.0, ui.FACE_REGULAR) })
-        v.field("query", hint, s.query, ui.FieldSpec { h: .Fixed(52.0), style: field, font: .Some(font(16.0, ui.FACE_REGULAR)) }, { move t => Msg.Query(move t) })
+        v.field("query", hint, s.query, ui.FieldSpec { h: .Fixed(46.0), style: field, font: .Some(font(16.0, ui.FACE_REGULAR)) }, { move t => Msg.Query(move t) })
         v.on_key(.Down, ui.Mods {}, .PalMove(1))
         v.on_key(.Up, ui.Mods {}, .PalMove(-1))
         v.on_key(.Enter, ui.Mods {}, .PalEnter)
@@ -550,12 +547,14 @@ fn palette(s: App, mut v: ui.View<Msg>) {
 fn ask(s: App, mut v: ui.View<Msg>) {
     let name = if s.selected() is .Some(i) { "${s.kinds[s.kind].kind} ${s.rows[i].name}" } else { "" }
     let (title, body, yes) = match s.ask {
-        .Unlock => ("Allow changes?", "This lets the app delete, scale and restart objects in this cluster until you lock it, switch cluster or quit. Your own cluster permissions still apply.", "Unlock")
-        .Delete => ("Delete $name?", "Kubernetes removes it and everything it owns. This can't be undone.", "Delete")
+        .Unlock => ("Allow changes?", "This lets the app delete, edit, scale and restart objects and open shells in this cluster until you lock it, switch cluster or quit. Your own cluster permissions still apply.", "Unlock")
+        .Delete => ("Delete $name?", "Kubernetes removes it and everything it owns. This can't be undone.", "Delete  ⌘↩")
         .Restart => ("Restart $name?", "Its pods are replaced step by step, following its update strategy.", "Restart")
         _ => ("Scale $name", "Set how many pods should run.", "Scale to ${s.replicas}")
     }
     scrim(mut v, "ask", std.num.max(s.h * 0.24, 40.0)) { mut v =>
+        // Deleting takes a chord, so a stray Enter can't do it.
+        v.key(.Enter, ui.Mods { cmd: s.ask is .Delete }, .Yes)
         v.col("c", ui.Box { gap: 11.0, pad: ui.Insets.all(20.0) }) { mut v =>
             v.text("t", title, text_style(mut v, ink(), 16.0, ui.FACE_SEMIBOLD))
             v.describe_heading()
@@ -581,7 +580,6 @@ fn toast(s: App, mut v: ui.View<Msg>) {
             bg: .Some(if s.toast_bad { rgb(0x4a1d20) } else { raised() }), border: .Some(tint(0.10)), border_w: 1.0, color: .Some(ink()), radius: 10.0, pad: ui.Insets.xy(15.0, 9.0)
             font: font(12.5, ui.FACE_MEDIUM), fade_enter: true, fade_exit: true, enter_dy: 12.0, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.4
         })
-        v.text("t", s.toast, st)
-        v.describe_live_polite()
+        v.row("b", ui.Box { style: st, w: .Hug }) { mut v => v.text("t", s.toast, v.style(ui.Style { color: .Some(ink()), font: font(12.5, ui.FACE_MEDIUM) })); v.describe_live_polite() }
     }
 }
