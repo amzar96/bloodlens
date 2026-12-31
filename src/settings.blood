@@ -1,8 +1,8 @@
 /// What the app remembers between runs: which kubeconfig files to show and which clusters are
-/// pinned. Paths and names only, never a credential.
+/// pinned, and the favorite kinds. Paths and names only, never a credential.
 namespace bloodlens
 
-pub struct Settings { files: Vec<str> = [], pins: Vec<Target> = [] }
+pub struct Settings { files: Vec<str> = [], pins: Vec<Target> = [], stars: Vec<str> = [] }
 
 /// One tab-separated entry per line. Unknown lines are skipped, so an older app can read a newer file.
 pub fn parse_settings(text: str) -> Settings {
@@ -10,6 +10,7 @@ pub fn parse_settings(text: str) -> Settings {
     for l in text.lines() {
         let f = l.split("\t")
         if f.len() == 2 && f[0] == "kubeconfig" && !f[1].is_empty() { out.files.push(f[1].clone()) }
+        if f.len() == 2 && f[0] == "star" { out.stars.push(f[1].clone()) }
         if f.len() == 3 && f[0] == "pin" { out.pins.push(Target { file: f[1].clone(), name: f[2].clone() }) }
     }
     out
@@ -22,6 +23,7 @@ pub fn print_settings(s: Settings) -> str {
     // A tab or line break in a path would read back as something else, so such an entry isn't kept.
     for f in s.files { if plain(f) { out.push("kubeconfig\t$f\n") } }
     for p in s.pins { if plain(p.file) && plain(p.name) { out.push("pin\t${p.file}\t${p.name}\n") } }
+    for k in s.stars { if plain(k) { out.push("star\t$k\n") } }
     out
 }
 

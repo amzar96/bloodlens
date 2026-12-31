@@ -82,6 +82,8 @@ pub enum Msg {
     /// Opens the log of one container of the selected pod.
     LogOf(str)
     Dock(DockMsg)
+    /// Puts a kind among the favorites, or takes it out.
+    Star(u64)
     /// Goes to another object.
     Jump(Ref)
     /// Asks to open a port: `pod/x` or `service/x`, its namespace and port.
@@ -192,6 +194,8 @@ pub struct App {
     phase: Phase = .Picking
     sources: Vec<Source> = [Source {}]
     pins: Vec<Target> = []
+    /// Favorite kinds, each as `resource.group`.
+    stars: Vec<str> = []
     /// The list of clusters covers an open connection.
     home: bool = false
     find_cluster: str = ""
@@ -372,6 +376,8 @@ pub fn App.clusters(s: App) -> Vec<(u64, u64)> {
     out
 }
 pub fn App.target(s: App, at: (u64, u64)) -> Target { Target { file: s.sources[at.0].path.clone(), name: s.sources[at.0].items[at.1].name.clone() } }
+pub fn App.starred(s: App, i: u64) -> bool { let k = s.kinds[i].star(); s.stars.find_index({ x => x == k }) is .Some(_) }
+
 pub fn App.pinned(s: App, t: Target) -> bool { s.pins.find_index({ p => p == t }) is .Some(_) }
 
 priv fn App.pick_target(mut s: App, t: Target) {
@@ -387,12 +393,13 @@ priv fn App.read_source(mut s: App, i: u64) {
 /// Starts from what was remembered, and asks for every file's clusters.
 pub fn App.restore(mut s: App, move kept: Settings) {
     s.pins = kept.pins.clone()
+    s.stars = kept.stars.clone()
     for f in kept.files { s.sources.push(Source { path: f.clone() }) }
     for i in 0..s.sources.len() { s.read_source(i) }
 }
 
 pub fn App.settings(s: App) -> Settings {
-    let out = Settings { pins: s.pins.clone() }
+    let out = Settings { pins: s.pins.clone(), stars: s.stars.clone() }
     for f in s.sources { if !f.path.is_empty() { out.files.push(f.path.clone()) } }
     out
 }
@@ -1044,6 +1051,7 @@ priv fn App.find(mut s: App) {
                 let hint = if s.kinds[i].group.is_empty() { "core" } else { s.kinds[i].group.clone() }
                 all.push(Hit { label: plural(s.kinds[i].kind), hint, act: .Kind(i) })
             }
+            if !s.over { all.push(Hit { label: "${if s.starred(s.kind) { "Remove" } else { "Add" }} ${plural(s.kinds[s.kind].kind)} ${if s.starred(s.kind) { "from" } else { "to" }} favorites", hint: "Sidebar", act: .Star(s.kind) }) }
             all.push(Hit { label: Deed.Terminal.label(), hint: "⌘T", act: .Ask(.Terminal) })
             for d in [Deed.AddRepo, Deed.UpdateRepos] { all.push(Hit { label: d.label(), hint: "Helm", act: .Ask(d) }) }
             for i in 0..CREATE.len() { all.push(Hit { label: Deed.Create(i).label(), hint: "New", act: .Ask(.Create(i)) }) }
@@ -1157,6 +1165,12 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.pal = .Closed; s.focus = .Clear; s.over = false; s.kind = i; s.filter = ""
             for n in 0..SECTIONS.len() { if SECTIONS[n] == s.kinds[i].section { s.folded[n] = false } }
             s.load()
+        }
+        .Star(i) => if i < s.kinds.len() {
+            let k = s.kinds[i].star()
+            s.pal = .Closed; s.focus = .Clear
+            if s.starred(i) { s.stars.retain({ x => x != k }); s.say("Removed from favorites", false) } else { s.stars.push(k); s.say("Added to favorites", false) }
+            s.save = true
         }
         .Fold(n) => s.folded[n] = !s.folded[n]
         .Namespace(n) => {

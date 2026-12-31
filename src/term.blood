@@ -21,8 +21,8 @@ pub fn Session.stop(move t: Session) needs { pty.PtySys, std.os.Libc } {
     let _ = tty.kill_and_close()
 }
 
-/// Shows what the program printed. False once it has ended.
-pub fn Session.read(mut t: Session, mut pane: ui.terminal.PaneState, now: u64, mut acts: Vec<ui.terminal.PaneAction>) -> bool
+/// Shows what the program printed: whether it still runs, and whether it printed anything.
+pub fn Session.read(mut t: Session, mut pane: ui.terminal.PaneState, now: u64, mut acts: Vec<ui.terminal.PaneAction>) -> (bool, bool)
     needs { pty.PtySys, std.os.Libc }
 {
     let buf = std.bytes.Bytes.new()
@@ -35,7 +35,7 @@ pub fn Session.read(mut t: Session, mut pane: ui.terminal.PaneState, now: u64, m
         break
     }
     if buf.len() > 0 { pane.feed(buf.view_of(), now, mut acts) }
-    live
+    (live, buf.len() > 0)
 }
 
 pub fn Session.write(mut t: Session, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {

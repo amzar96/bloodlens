@@ -32,7 +32,8 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
     let running = true
     while running {
         flush(engine, mut s, r.window_handle(ui.app.MAIN))
-        tend_tty(mut tty, mut s, env)
+        // This comes after the last drawing, so without a nudge it would show with the next tick.
+        if tend_tty(mut tty, mut s, env) { r.invalidate(ui.app.MAIN); r.wake_now() }
         let fds: Vec<i32> = []
         for t in tty { fds.push(t.fd) }
         running = r.next(mut s,
@@ -99,12 +100,13 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
 
 priv fn wall_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
-/// Starts, feeds and ends the terminals of the dock's tabs.
-priv fn tend_tty(mut tty: Vec<Session>, mut s: App, env: [str]) needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+/// Starts, feeds and ends the terminals of the dock's tabs. True when there is something to draw.
+priv fn tend_tty(mut tty: Vec<Session>, mut s: App, env: [str]) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+    let fresh = false
     let i: u64 = 0
     while i < tty.len() {
         if s.docks.find_index({ d => d.id == tty[i].id && !d.over }) is .Some(_) { i += 1; continue }
-        let t = tty.swap_remove(i) catch { NotFound {} => return }
+        let t = tty.swap_remove(i) catch { NotFound {} => return true }
         t.stop()
     }
     for n in 0..s.docks.len() {
@@ -121,7 +123,9 @@ priv fn tend_tty(mut tty: Vec<Session>, mut s: App, env: [str]) needs { pty.PtyS
                 if tty.find_index({ t => t.id == s.docks[n].id }) is .Some(t) {
                     if s.docks[n].size is .Some(z) { tty[t].resize(z); s.docks[n].size = .None }
                     if s.docks[n].tx.len() > 0 { tty[t].write(s.docks[n].tx.view_of()); s.docks[n].tx.clear() }
-                    if !tty[t].read(mut pane, s.mono, mut acts) {
+                    let (live, new) = tty[t].read(mut pane, s.mono, mut acts)
+                    if new || !live { fresh = true }
+                    if !live {
                         pane.feed("\r\n\x1b[2m[ended]\x1b[0m\r\n", s.mono, mut acts)
                         s.docks[n].over = true
                     }
@@ -131,6 +135,7 @@ priv fn tend_tty(mut tty: Vec<Session>, mut s: App, env: [str]) needs { pty.PtyS
         }
         s.docks[n].act(move acts)
     }
+    fresh
 }
 
 /// Carries out what the last update asked for.

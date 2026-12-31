@@ -161,6 +161,12 @@ fn chip(mut v: ui.View<Msg>, key: str, name: str, label: str, strong: bool, msg:
 }
 
 /// A line of the sidebar.
+/// A kind in the sidebar. A right click makes it a favorite.
+fn entry(s: App, mut v: ui.View<Msg>, i: u64) {
+    nav(mut v, s.kinds[i].icon(), plural(s.kinds[i].kind), "", !s.over && i == s.kind, .Kind(i))
+    v.on_right_click(.Star(i))
+}
+
 fn nav(mut v: ui.View<Msg>, name: str, label: str, side: str, on: bool, msg: Msg) {
     let st = v.style(ui.Style { bg: .Some(if on { fill() } else { ui.Color.clear() }), hover_bg: .Some(if on { fill() } else { tint(0.07) }), radius: 5.0, pad: ui.Insets { left: 8.0, right: 8.0 } })
     v.row("nav", ui.Box { style: st, h: .Fixed(27.0), gap: 7.0, align: .Center }) { mut v =>
@@ -409,6 +415,10 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
         v.describe_label("Switch cluster, now ${s.at.name}")
         v.scroll("kinds", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 16.0 } }) { mut v =>
             v.col("over", ui.Box {}) { mut v => nav(mut v, "chart.pie", "Overview", "", s.over, .Overview) }
+            if s.stars.len() > 0 {
+                v.row("stars", ui.Box { h: .Fixed(29.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", "Favorites", text_style(mut v, muted(), 11.0, ui.FACE_SEMIBOLD)) }
+                for i in 0..s.kinds.len() { if s.starred(i) { v.col_at("star", i, ui.Box {}) { mut v => entry(s, mut v, i) } } }
+            }
             for n in 0..SECTIONS.len() {
                 let any = false
                 for k in s.kinds { if k.section == SECTIONS[n] { any = true; break } }
@@ -425,7 +435,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                 if s.folded[n] { continue }
                 for i in 0..s.kinds.len() {
                     if s.kinds[i].section != SECTIONS[n] { continue }
-                    v.col_at("kind", i, ui.Box {}) { mut v => nav(mut v, s.kinds[i].icon(), plural(s.kinds[i].kind), "", !s.over && i == s.kind, .Kind(i)) }
+                    v.col_at("kind", i, ui.Box {}) { mut v => entry(s, mut v, i) }
                 }
             }
         }

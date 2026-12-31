@@ -93,6 +93,9 @@ pub fn section_of(group: str) -> Section {
     .Custom
 }
 
+/// Names a kind whatever its version, so that a favorite outlives an upgrade.
+pub fn Kind.star(k: Kind) -> str { "${k.resource}.${k.group}" }
+
 /// Whether a table comes from this app or from helm, and not from Kubernetes.
 pub fn Kind.is_own(k: Kind) -> bool { k.group == "local" || k.group == "helm" }
 

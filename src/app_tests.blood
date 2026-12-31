@@ -261,6 +261,8 @@ test "the overview counts each object once as it changes" {
 
 test "settings survive a round trip" {
     let kept = Settings { files: ["/k/my file"], pins: [Target { file: "/k/my file", name: "prod" }, at("dev")] }
+    kept.stars.push("pods.")
     let back = parse_settings(print_settings(kept))
+    assert back.stars == ["pods."]
     assert back.files == ["/k/my file"] && back.pins == kept.pins
 }
