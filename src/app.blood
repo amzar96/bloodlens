@@ -42,6 +42,7 @@ pub enum Msg {
     Filter(str)
     FocusFilter
     Sort(u64)
+    /// Down is positive. Blood has already applied the Mac's own scroll direction setting.
     Wheel(f32)
     Move(i64)
     Row(u64)
@@ -62,6 +63,8 @@ pub enum Msg {
     PalEnter
     Namespace(str)
     GoContext(str)
+    /// Back to the list of clusters, which also cancels an attempt to connect.
+    Leave
     Ask(Ask)
     Replicas(i64)
     Yes
@@ -122,6 +125,8 @@ pub struct App {
     contexts: Vec<Context> = []
     contexts_ready: bool = false
     pick: u64 = 0
+    /// Bring the picked cluster into view.
+    pick_moved: bool = false
     ctx: str = ""
     ctx_error: str = ""
     connect_ms: u64 = 0
@@ -219,6 +224,8 @@ pub fn App.selected_at(s: App) -> Option<u64> {
 
 pub fn App.current_kind(s: App) -> Kind { s.kinds[s.kind].clone() }
 
+pub const PICK_H: f32 = 46.0
+pub fn App.picker_h(s: App) -> f32 { std.num.min(s.contexts.len().to_f32() * PICK_H + 12.0, std.num.max(s.h - 260.0, 120.0)) }
 pub fn App.list_h(s: App) -> f32 { std.num.max(s.h - TOP_H - HEAD_H - FOOT_H, 0.0) }
 pub fn App.text_h(s: App) -> f32 {
     let chips = if s.tab is .Logs && s.containers.len() > 1 { CHIPS_H } else { 0.0 }
@@ -411,17 +418,21 @@ pub fn App.apply(mut s: App, move ev: Ev) {
     match move ev {
         .Contexts(c) => {
             s.contexts_ready = true
-            s.pick = c.items.find_index({ x => x.name == c.current }) ?? 0
+            let keep = if !s.ctx.is_empty() { s.ctx.clone() } else if s.pick < s.contexts.len() { s.contexts[s.pick].name.clone() } else { c.current.clone() }
+            s.pick = c.items.find_index({ x => x.name == keep }) ?? 0
+            s.pick_moved = true
             s.contexts = c.items.clone()
         }
         .ContextsFailed(why) => { s.contexts_ready = true; s.ctx_error = move why }
-        .Connected { ms, .. } => {
+        .Connected { ctx, ms } => {
+            // An answer to an attempt that was cancelled.
+            if s.phase is .Picking || ctx != s.ctx { return }
             s.phase = .Connected
             s.connect_ms = ms
             s.out.push(.Watch { id: NS_ID, path: "/api/v1/namespaces" })
             s.load()
         }
-        .ConnectFailed(why) => { s.phase = .Picking; s.ctx_error = move why }
+        .ConnectFailed { ctx, why } => if !(s.phase is .Picking) && ctx == s.ctx { s.leave(); s.ctx_error = "Couldn't connect to $ctx. ${advice(why)}" }
         .Kinds(kinds) => {
             // New kinds come after the known ones, so indexes stay valid.
             s.kinds = move kinds
@@ -583,29 +594,17 @@ pub fn App.update(mut s: App, move msg: Msg) {
             if s.pane is .Some(_) { s.term_in(.Resize { width_pt: drawer_w(w) - 1.0, height_pt: s.text_h() }) }
         }
 
-        .PickMove(d) => s.pick = step(s.pick, d, s.contexts.len())
+        .PickMove(d) => { s.pick = step(s.pick, d, s.contexts.len()); s.pick_moved = true }
         .Pick(i) => { s.pick = i; s.update(.Connect) }
         .Connect => if s.pick < s.contexts.len() { let c = s.contexts[s.pick].name.clone(); s.update(.GoContext(move c)) }
         .GoContext(c) => {
-            s.close_drawer()
-            s.pal = .Closed
-            s.focus = .Clear
+            s.leave()
             s.ctx = move c
-            s.ctx_error = ""
-            // A new cluster always starts locked.
-            s.unlocked = false
+            s.pick = s.contexts.find_index({ x => x.name == s.ctx }) ?? s.pick
             s.phase = .Connecting
-            s.kinds = builtin_kinds()
-            s.kind = 0
-            s.ns = ""
-            s.filter = ""
-            s.namespaces.clear()
-            s.rows.clear(); s.by_uid.clear(); s.shown.clear(); s.cols.clear(); s.wants.clear()
-            s.table = 0
-            s.sel = ""
-            s.loading = true
             s.out.push(.Connect { ctx: s.ctx.clone() })
         }
+        .Leave => if !(s.phase is .Picking) { s.leave(); s.out.push(.Disconnect); s.out.push(.LoadContexts) }
 
         .Kind(i) => if i < s.kinds.len() {
             s.pal = .Closed; s.focus = .Clear; s.kind = i; s.filter = ""
@@ -625,7 +624,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
             else { s.sort = .Some(c); s.desc = false }
             s.arrange()
         }
-        .Wheel(dy) => { s.y -= dy; s.clamp_y() }
+        .Wheel(dy) => { s.y += dy; s.clamp_y() }
         .Move(d) => {
             if s.shown.len() == 0 { return }
             let at = if s.selected_at() is .Some(i) { step(i, d, s.shown.len()) } else { 0 }
@@ -647,13 +646,14 @@ pub fn App.update(mut s: App, move msg: Msg) {
             if !(s.ask is .None) { s.ask = .None }
             else if !(s.pal is .Closed) { s.pal = .Closed; s.focus = .Clear }
             else if s.open { s.close_drawer() }
+            else if s.phase is .Connecting { s.update(.Leave) }
             else if !s.filter.is_empty() { s.filter = ""; s.focus = .Clear; s.arrange() }
             else { s.focus = .Clear }
         }
         .Shut => { s.close_drawer(); s.focus = .Clear }
         .Show(t) => if t is .Term { s.update(.Ask(.Shell)) } else if s.open && !(t is .Logs && !s.has_logs()) { s.tab = t; s.load_tab() }
         .TextWheel(dy) => {
-            s.text.y = clamp(s.text.y - dy, 0.0, s.text_max())
+            s.text.y = clamp(s.text.y + dy, 0.0, s.text_max())
             if s.tab is .Logs { s.text.follow = s.text.y >= s.text_max() - 1.0 }
         }
         .Term(e) => s.term_in(e)
@@ -666,7 +666,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
         }
 
         .OpenPal(p) => {
-            if s.phase is .Picking { return }
+            if !(s.phase is .Connected) { return }
             s.pal = p; s.query = ""; s.ask = .None; s.focus = .Palette
             s.find()
         }
@@ -772,6 +772,47 @@ priv fn App.reopen(mut s: App) {
     s.open = true
     s.tab = tab
     s.load_tab()
+}
+
+/// Forgets the cluster: its rows, its details and the permission to change it.
+priv fn App.leave(mut s: App) {
+    s.close_drawer()
+    s.pal = .Closed
+    s.ask = .None
+    s.after = .None
+    s.focus = .Clear
+    s.phase = .Picking
+    s.pick_moved = true
+    s.ctx = ""
+    s.ctx_error = ""
+    s.unlocked = false
+    s.kinds = builtin_kinds()
+    s.kind = 0
+    s.ns = ""
+    s.filter = ""
+    s.error = ""
+    s.namespaces.clear()
+    s.rows.clear(); s.by_uid.clear(); s.shown.clear(); s.cols.clear(); s.wants.clear(); s.fresh.clear()
+    s.relisting = false
+    s.table = 0
+    s.sel = ""
+}
+
+/// What to do about a failed connection, then the first line of kubectl's own words.
+pub fn advice(why: str) -> str {
+    let w = lower(why)
+    // Order matters: a missing login helper is also reported as "getting credentials".
+    let tip = if w.contains("executable") && w.contains("not found") { "This context signs in with a program that isn't installed, or isn't on your PATH." }
+        else if w.contains("getting credentials") || w.contains("unauthorized") || w.contains("sso") || w.contains("expired") { "Your login may have expired: sign in again, then retry." }
+        else if w.contains("no such host") || w.contains("timeout") || w.contains("didn't answer") || w.contains("no route") { "The cluster can't be reached: check your network or VPN." }
+        else if w.contains("connection refused") { "Nothing answers at that address: the cluster may be stopped." }
+        else if w.contains("x509") || w.contains("certificate") { "The cluster's certificate isn't trusted." }
+        // kubectl asks for a user name when the context has no user, and gets no answer.
+        else if w.trim() == "error: eof" { return "This context has no user in its kubeconfig." }
+        else { "" }
+    let lines = why.trim().lines()
+    let first = if lines.len() > 0 { lines[0].clone() } else { "" }
+    if tip.is_empty() { first } else { "$tip\n$first" }
 }
 
 priv fn step(at: u64, d: i64, len: u64) -> u64 {

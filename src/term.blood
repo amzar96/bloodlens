@@ -80,7 +80,8 @@ pub fn term_input(e: ui.InputEvent, pane: ui.terminal.PaneState) -> Option<ui.te
         .Move => .Some(.PointerMove { col, row, x_pt: e.x, y_pt: e.y, mods })
         .Up { button } => if button is .Left { .Some(.PointerUp { button: .Left, col, row, x_pt: e.x, y_pt: e.y, mods }) } else { .None }
         .Wheel { dy, precise, .. } => {
-            let lines = if precise { dy / pane.metrics.cell_h } else { dy }
+            // The pane counts lines up, the wheel counts down.
+            let lines = if precise { -dy / pane.metrics.cell_h } else { -dy }
             let n = if lines > 0.0 && lines < 1.0 { 1.0 } else if lines < 0.0 && lines > -1.0 { -1.0 } else { lines }
             .Some(.Scroll { delta_lines: n.to_i64(), mods, col, row, x_pt: e.x, y_pt: e.y })
         }

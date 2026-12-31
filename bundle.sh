@@ -3,6 +3,8 @@
 set -eu
 cd "$(dirname "$0")"
 app=dist/Bloodlens.app/Contents
+# A new file each time, so a copy that is running keeps its own.
+rm -rf dist/Bloodlens.app
 mkdir -p "$app/MacOS"
 blood build --release -o "$app/MacOS/Bloodlens"
 cat > "$app/Info.plist" <<'P'

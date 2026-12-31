@@ -17,6 +17,7 @@ blood test
 | Key | Does |
 |---|---|
 | ⌘K | Go to any kind, namespace or action |
+| ⌘[ | Back to the list of clusters (also the button at the top left) |
 | ⌘N, ⌘O | Switch namespace, switch cluster |
 | /, ⌘F | Filter. Every word must match |
 | ↑ ↓ or j k, Enter, Esc | Move, open, close |

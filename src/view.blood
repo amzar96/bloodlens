@@ -76,7 +76,7 @@ fn pill(mut v: ui.View<Msg>, key: str, label: str, strong: bool, msg: Msg) {
 pub fn draw(s: App, mut v: ui.View<Msg>) {
     let root = box_style(mut v, canvas())
     v.stack("root", ui.Box { style: root, h: .Fill }) { mut v =>
-        if s.phase is .Picking { picker(s, mut v) } else { main_view(s, mut v) }
+        if s.phase is .Connected { main_view(s, mut v) } else { picker(s, mut v) }
         if !(s.pal is .Closed) { palette(s, mut v) }
         if !(s.ask is .None) { ask(s, mut v) }
         if s.toast_until != 0 { toast(s, mut v) }
@@ -89,13 +89,14 @@ fn keys(s: App, mut v: ui.View<Msg>) {
     let cmd = ui.Mods { cmd: true }
     v.key(.Escape, none, .Back)
     v.key(.Char { ch: 'q' }, cmd, .Quit)
-    if s.phase is .Picking {
+    if !(s.phase is .Connected) {
         v.key(.Down, none, .PickMove(1)); v.key(.Up, none, .PickMove(-1)); v.key(.Enter, none, .Connect)
         return
     }
     v.key(.Char { ch: 'k' }, cmd, .OpenPal(.All))
     v.key(.Char { ch: 'n' }, cmd, .OpenPal(.Namespaces))
     v.key(.Char { ch: 'o' }, cmd, .OpenPal(.Contexts))
+    v.key(.Char { ch: '[' }, cmd, .Leave)
     v.key(.Char { ch: 'f' }, cmd, .FocusFilter)
     v.key(.Char { ch: 'c' }, cmd, .Copy)
     if !(s.ask is .None) || !(s.pal is .Closed) { return }
@@ -129,7 +130,7 @@ fn picker(s: App, mut v: ui.View<Msg>) {
                 v.text("none", "kubectl has no contexts. Add one to your kubeconfig, then reopen the app.", sub)
             }
             let list = v.style(ui.Style { bg: .Some(panel()), border: .Some(line()), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(6.0), clip_children: true })
-            let high = std.num.min(s.contexts.len().to_f32() * 46.0 + 12.0, std.num.max(s.h - 220.0, 120.0))
+            let high = s.picker_h()
             if s.contexts.len() > 0 {
                 v.scroll("list", ui.Box { style: list, h: .Fixed(high) }) { mut v =>
                     let name = text_style(mut v, ink(), 13.5, ui.FACE_MEDIUM)
@@ -140,7 +141,7 @@ fn picker(s: App, mut v: ui.View<Msg>) {
                             bg: .Some(if on { blood().with_alpha(0.20) } else { ui.Color.clear() }), hover_bg: .Some(if on { blood().with_alpha(0.26) } else { tint(0.05) })
                             radius: 8.0, pad: ui.Insets.xy(12.0, 6.0), animate: true
                         })
-                        v.col_ix(i, ui.Box { style: row, h: .Fixed(46.0), gap: 2.0, justify: .Center }) { mut v =>
+                        v.col_ix(i, ui.Box { style: row, h: .Fixed(PICK_H), gap: 2.0, justify: .Center }) { mut v =>
                             let n = cut(mut v, s.contexts[i].name, 470.0, font(13.5, ui.FACE_MEDIUM))
                             let u = cut(mut v, s.contexts[i].server, 470.0, font(11.5, ui.FACE_REGULAR))
                             v.text("n", n, name)
@@ -151,7 +152,14 @@ fn picker(s: App, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            v.text("help", "Up and Down to move, Enter to connect", sub)
+            if s.phase is .Connecting {
+                v.row("busy", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.text("t", "Connecting to ${s.ctx}...", text_style(mut v, tone_color(.Busy), 13.0, ui.FACE_MEDIUM))
+                    v.describe_live_polite()
+                    v.spacer("s", .Fill, .Hug)
+                    pill(mut v, "stop", "Cancel", false, .Leave)
+                }
+            } else { v.text("help", "Up and Down to move, Enter to connect", sub) }
         }
     }
 }
@@ -193,7 +201,17 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(panel()), clip_children: true })
     let head = text_style(mut v, muted(), 11.5, ui.FACE_SEMIBOLD)
     v.col("side", ui.Box { style: st, w: .Fixed(SIDE_W), h: .Fill }) { mut v =>
-        v.spacer("lights", .Fill, .Fixed(TOP_H))
+        v.spacer("lights", .Fill, .Fixed(TOP_H - 6.0))
+        v.col("where", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 6.0 } }) { mut v =>
+            let back = v.style(ui.Style { bg: .Some(tint(0.05)), hover_bg: .Some(tint(0.11)), pressed_bg: .Some(tint(0.16)), radius: 7.0, pad: ui.Insets.xy(8.0, 0.0) })
+            v.row("back", ui.Box { style: back, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+                icon(mut v, "i", "chevron.left", 10.0, soft())
+                let name = cut(mut v, s.ctx, SIDE_W - 62.0, font(12.5, ui.FACE_MEDIUM))
+                v.text("t", name, text_style(mut v, ink(), 12.5, ui.FACE_MEDIUM))
+            }
+            v.on_click(.Leave)
+            v.describe_label("Leave ${s.ctx} and choose another cluster")
+        }
         v.scroll("kinds", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 16.0 } }) { mut v =>
             for n in 0..SECTIONS.len() {
                 let any = false
@@ -300,7 +318,7 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
     if !s.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", if s.rows.len() > 0 { "This list may be out of date. Trying again. ${s.error}" } else { s.error.clone() }) } }
     if s.shown.len() == 0 && s.error.is_empty() {
         let st = text_style(mut v, muted(), 13.0, ui.FACE_REGULAR)
-        let why = if s.phase is .Connecting { "Connecting to ${s.ctx}..." } else if s.loading { "Loading..." }
+        let why = if s.loading { "Loading..." }
             else if !s.filter.is_empty() { "Nothing matches \"${s.filter}\"" } else { "Nothing here" }
         v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", why, st) }
         return
@@ -350,7 +368,7 @@ fn footer(s: App, mut v: ui.View<Msg>) {
     let small = text_style(mut v, muted(), 11.5, ui.FACE_REGULAR)
     hair(mut v, "h3")
     v.row("foot", ui.Box { style: st, h: .Fixed(FOOT_H - 2.0), gap: 8.0, align: .Center }) { mut v =>
-        let dot = v.style(ui.Style { bg: .Some(tone_color(if !s.error.is_empty() { .Bad } else if s.phase is .Connected { .Ok } else { .Busy })), radius: 3.0, animate: true })
+        let dot = v.style(ui.Style { bg: .Some(tone_color(if !s.error.is_empty() { .Bad } else { .Ok })), radius: 3.0, animate: true })
         v.rect("dot", ui.Box { style: dot, w: .Fixed(6.0), h: .Fixed(6.0) })
         v.text("ctx", s.ctx, small)
         if s.loading && s.left > 0 { v.text("more", "${s.left} more to load", small) }

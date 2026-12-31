@@ -16,6 +16,8 @@ fn ready() -> App {
     s
 }
 
+fn has_leave(s: App) -> bool { s.out.find_index({ c => c is .Disconnect }) is .Some(_) }
+
 fn names(s: App) -> str {
     let out: Vec<str> = []
     for i in s.shown { out.push(s.rows[i].name.clone()) }
@@ -48,6 +50,55 @@ test "events of a stream that was replaced are ignored" {
     s.update(.Kind(1))
     s.apply(.Changes { id: old, items: change(.Added, row("9", "ghost", "")) })
     assert s.rows.len() == 0 && s.loading
+}
+
+test "the cluster opens only after it answers, and a failure stays on the list" {
+    let s = App {}
+    s.update(.GoContext("down"))
+    assert s.phase is .Connecting
+    s.apply(.ConnectFailed { ctx: "down", why: "dial tcp: i/o timeout" })
+    assert s.phase is .Picking && s.ctx_error.contains("VPN") && s.ctx_error.contains("i/o timeout")
+    // Cancelled: a late answer opens nothing.
+    s.update(.GoContext("slow"))
+    s.update(.Back)
+    assert s.phase is .Picking && has_leave(s)
+    s.apply(.Connected { ctx: "slow", ms: 1 })
+    assert s.phase is .Picking
+    // A late failure of one cluster doesn't end the attempt at another.
+    s.update(.GoContext("b"))
+    s.apply(.ConnectFailed { ctx: "slow", why: "x" })
+    assert s.phase is .Connecting
+}
+
+test "leaving a cluster forgets it and locks" {
+    let s = ready()
+    s.update(.Move(0)); s.update(.Ask(.Delete)); s.update(.Yes)
+    assert s.unlocked
+    s.update(.Leave)
+    assert s.phase is .Picking && !s.unlocked && s.rows.len() == 0 && s.ask is .None && has_leave(s)
+}
+
+test "a failure says what to do" {
+    assert advice("getting credentials: exec: executable aws not found\n\nIt looks like").contains("isn't installed")
+    assert !advice("getting credentials: exec: executable aws not found\n\nIt looks like").contains("looks like")
+    assert advice("getting credentials: exec: exit code 1").contains("sign in again")
+    assert advice("dial tcp 1.2.3.4:443: connect: connection refused").contains("may be stopped")
+}
+
+/// Scrolls by what macOS reports, which already follows the Mac's scroll direction setting:
+/// negative means the content moves up.
+fn mac_scroll(mut s: App, points: i32) {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: points * 16, t_ns: 1 }
+    if ev.input(0.0, 0.0) is .Some(ui.Input.Wheel { dy, .. }) { s.update(.Wheel(dy)) }
+}
+
+test "the list follows the Mac's scroll direction" {
+    let s = ready()
+    s.h = 160.0
+    mac_scroll(mut s, -20)
+    assert s.y > 0.0
+    mac_scroll(mut s, 20)
+    assert s.y == 0.0
 }
 
 test "listing again keeps the old rows until the new list is whole" {

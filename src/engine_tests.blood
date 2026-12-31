@@ -10,3 +10,8 @@ test "a log line can't carry colors, control characters or broken text" {
     assert clean_line("\x1b[31mred\x1b[0m\tx\x07") == "red    x"
     assert clean_line([104u8, 105u8, 255u8]).starts_with("hi")
 }
+
+test "kubectl's log prefix is left out of a message" {
+    assert last_line("a\nE0101 03:12:55.7 72054 proxy_server.go:147] Error while proxying: refused\n") == "Error while proxying: refused"
+    assert last_line("plain") == "plain"
+}

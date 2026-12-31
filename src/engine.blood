@@ -25,8 +25,9 @@ pub enum Cmd {
 pub enum Ev {
     Contexts(Contexts)
     ContextsFailed(str)
+    /// The cluster itself has answered.
     Connected { ctx: str, ms: u64 }
-    ConnectFailed(str)
+    ConnectFailed { ctx: str, why: str }
     Kinds(Vec<Kind>)
     /// A page of a list. `first` replaces what was there; `last` means the watch is starting.
     Page { id: u64, page: Page, first: bool, last: bool }
@@ -42,6 +43,8 @@ pub enum Ev {
 pub const TABLE_ACCEPT: str = "application/json;as=Table;g=meta.k8s.io;v=v1"
 pub const YAML_ACCEPT: str = "application/yaml"
 const DISCOVERY_ACCEPT: str = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList"
+/// How long a cluster may take to give its first answer. A login helper may need part of it.
+const CONNECT_NS: u64 = 45_000_000_000
 /// Stream ids at or above this are the engine's own.
 const OWN_ID: u64 = 1 << 60
 const PAGE_ROWS: u64 = 500
@@ -50,7 +53,7 @@ const MAX_BODY: u64 = 256 * 1024 * 1024
 const WAKE: std.sys.Token = std.sys.Token { raw: std.u64.MAX - 1 }
 
 @derive(Copy, Eq)
-priv enum What { List, Watching, Doc, Log, Discovery }
+priv enum What { Probe, List, Watching, Doc, Log, Discovery }
 
 priv struct Stream {
     id: u64
@@ -194,6 +197,8 @@ priv struct Proxy {
     sock: str
     started: u64
     ready: bool = false
+    /// The cluster behind it has answered.
+    proven: bool = false
     errors: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -341,7 +346,7 @@ priv fn connect(mut st: Core, ctx: str, out: Out) needs { std.sys.Process, std.s
     st.generation += 1
     let dir = "${st.dir}-${st.generation}"
     let sock = "$dir/k.sock"
-    if sock.len() > std.os.UNIX_PATH_MAX { out.send(.ConnectFailed("the temporary folder's path is too long for a socket")); return }
+    if sock.len() > std.os.UNIX_PATH_MAX { out.send(.ConnectFailed { ctx: ctx.clone(), why: "the temporary folder's path is too long for a socket" }); return }
     let cmd = std.sys.command("/bin/sh")
     for a in ["-c", GUARD, "bloodlens", dir, "kubectl", "proxy", "--unix-socket=$sock", "--context=$ctx",
         "--reject-methods=^(POST|PUT|PATCH|DELETE|CONNECT)$$"] { cmd.args.push(a.clone()) }
@@ -351,7 +356,7 @@ priv fn connect(mut st: Core, ctx: str, out: Out) needs { std.sys.Process, std.s
         let child = std.sys.spawn_io(cmd, opts)?
         st.kinds = builtin_kinds()
         st.proxy.push_linear(Proxy { child: move child, ctx: ctx.clone(), sock, started: std.sys.Clock.now() })
-    } catch { std.sys.IoError { kind, .. } => out.send(.ConnectFailed("couldn't start kubectl: ${kind.message()}")) }
+    } catch { std.sys.IoError { kind, .. } => out.send(.ConnectFailed { ctx: ctx.clone(), why: "couldn't start kubectl: ${kind.message()}" }) }
 }
 
 /// Drains the proxy's error output, and notices when its socket starts to answer.
@@ -366,25 +371,35 @@ priv fn tend_proxy(mut st: Core, mut poller: std.sys.Poller, out: Out)
     if !p.ready {
         let waited = std.sys.Clock.now() - p.started
         became_ready = try { std.sys.Net.close_quiet(std.os.unix_connect(p.sock)?); true } catch { std.os.Errno { .. } => false }
-        if became_ready {
-            p.ready = true
-            out.send(.Connected { ctx: p.ctx.clone(), ms: waited / 1_000_000 })
-        } else {
+        if became_ready { p.ready = true } else {
             let text = p.errors.to_str() ?? ""
             if text.contains("rror") || text.contains("not found") || waited > 15_000_000_000 {
                 failed = if text.is_empty() { "kubectl proxy didn't start" } else { text.trim().clone() }
             }
         }
     }
+    if p.ready && !p.proven && std.sys.Clock.now() - p.started > CONNECT_NS { failed = "the cluster didn't answer in ${CONNECT_NS / 1_000_000_000} seconds" }
     st.proxy.push_linear(move p)
-    if became_ready {
-        for path in ["/api", "/apis"] {
-            st.next_own += 1
-            let id = st.next_own
-            open(mut st, mut poller, Stream { id, what: .Discovery, path: path.clone(), accept: DISCOVERY_ACCEPT }, out)
-        }
-    }
-    if !failed.is_empty() { out.send(.ConnectFailed(move failed)); close_all(mut st, mut poller) }
+    // kubectl opens its socket without contacting the cluster, so ask the cluster something.
+    if became_ready { open_own(mut st, mut poller, .Probe, "/version", "application/json", out) }
+    if !failed.is_empty() { give_up(mut st, mut poller, failed, out) }
+}
+
+priv fn open_own(mut st: Core, mut poller: std.sys.Poller, what: What, path: str, accept: str, out: Out)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Process, std.os.Libc }
+{
+    st.next_own += 1
+    let id = st.next_own
+    open(mut st, mut poller, Stream { id, what, path: path.clone(), accept: accept.clone() }, out)
+}
+
+/// Ends a connection that never worked.
+priv fn give_up(mut st: Core, mut poller: std.sys.Poller, why: str, out: Out)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Process, std.os.Libc }
+{
+    let ctx = if st.proxy.len() > 0 { st.proxy[0].ctx.clone() } else { "" }
+    close_all(mut st, mut poller)
+    out.send(.ConnectFailed { ctx, why: why.clone() })
 }
 
 priv fn close_all(mut st: Core, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Process } {
@@ -414,7 +429,7 @@ priv fn drop_stream(mut st: Core, i: u64, mut poller: std.sys.Poller) needs { st
 }
 
 priv fn open(mut st: Core, mut poller: std.sys.Poller, move s: Stream, out: Out)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
 {
     if stream_ix(st, s.id) is .Some(i) { drop_stream(mut st, i, mut poller) }
     st.streams.push(move s)
@@ -438,7 +453,7 @@ priv fn target(s: Stream) -> str {
 /// Sends the stream's request on a new connection. HTTP/1.0 makes the server end a body by closing,
 /// so there are no chunks to decode.
 priv fn request(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
 {
     let sock = if st.proxy.len() > 0 { st.proxy[0].sock.clone() } else { "" }
     let head = "GET ${target(st.streams[i])} HTTP/1.0\r\nHost: localhost\r\nAccept: ${st.streams[i].accept}\r\n\r\n"
@@ -464,8 +479,9 @@ priv fn dial(sock: str, head: str, id: u64, mut poller: std.sys.Poller) -> i32
 
 /// Reports a failure. Lists, watches and logs try again, more slowly each time.
 priv fn fail_stream(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out, why: str)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
 {
+    if st.streams[i].what is .Probe { give_up(mut st, mut poller, why, out); return }
     hang_up(mut st.streams[i], mut poller)
     st.streams[i].fails += 1
     let what = st.streams[i].what
@@ -482,7 +498,7 @@ priv fn fail_stream(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out, 
 }
 
 priv fn retry_due(mut st: Core, mut poller: std.sys.Poller, out: Out)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
 {
     let now = std.sys.Clock.now()
     let i: u64 = 0
@@ -494,7 +510,7 @@ priv fn retry_due(mut st: Core, mut poller: std.sys.Poller, out: Out)
 
 /// Reads what a socket has and hands over whatever is complete.
 priv fn pump(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
 {
     if st.streams[i].raw < 0 { return }
     let eof = read_all(mut st.streams[i])
@@ -599,7 +615,7 @@ priv fn take_lines(mut s: Stream, out: Out, eof: bool) needs { std.os.Libc } {
 
 /// The server closed the connection: act on the finished answer.
 priv fn finish(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, std.os.Libc }
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Net, std.os.Libc }
 {
     let what = st.streams[i].what
     let id = st.streams[i].id
@@ -609,7 +625,8 @@ priv fn finish(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
         fail_stream(mut st, i, mut poller, out, "the connection closed early")
         return
     }
-    if status != 200 {
+    // 403 also proves the cluster is there and knows who is asking.
+    if status != 200 && !(what is .Probe && status == 403) {
         // 410 Gone: the version to watch from is too old, so list again.
         if status == 410 && what is .Watching { st.streams[i].what = .List }
         let why = explain(status, st.streams[i].rx.view_of())
@@ -621,6 +638,13 @@ priv fn finish(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
     hang_up(mut st.streams[i], mut poller)
     let body = std.mem.take(mut st.streams[i].rx)
     match what {
+        .Probe => {
+            drop_stream(mut st, i, mut poller)
+            if st.proxy.len() == 0 { return }
+            st.proxy[0].proven = true
+            out.send(.Connected { ctx: st.proxy[0].ctx.clone(), ms: (std.sys.Clock.now() - st.proxy[0].started) / 1_000_000 })
+            for path in ["/api", "/apis"] { open_own(mut st, mut poller, .Discovery, path, DISCOVERY_ACCEPT, out) }
+        }
         .List => {
             let page = try { parse_table(body.view_of())? } catch {
                 std.json.Bad { .. } => { fail_stream(mut st, i, mut poller, out, "the server's list couldn't be read"); return }
@@ -646,9 +670,13 @@ priv fn finish(mut st: Core, i: u64, mut poller: std.sys.Poller, out: Out)
     }
 }
 
-priv fn last_line(s: str) -> str {
+pub fn last_line(s: str) -> str {
     let v = s.trim().lines()
-    if v.len() == 0 { "" } else { v[v.len() - 1].clone() }
+    if v.len() == 0 { return "" }
+    // kubectl's log prefix, as in `E0101 03:12:55.737224   72054 proxy_server.go:147] `.
+    let line = v[v.len() - 1].clone()
+    let at = line.find("] ") ?? line.len()
+    if at < 80 && at < line.len() { line[at + 2..line.len()].clone() } else { line }
 }
 
 /// The server's own message when it sent a Status object, else its plain text.

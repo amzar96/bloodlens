@@ -64,6 +64,12 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
                     .Term => c.focus(app.child("root").child("main").child("drawer").child("d").child("term"))
                 }
                 s.focus = .Keep
+                if s.pick_moved {
+                    s.pick_moved = false
+                    let middle = s.pick.to_f32() * PICK_H - (s.picker_h() - PICK_H) / 2.0
+                    let most = s.contexts.len().to_f32() * PICK_H + 12.0 - s.picker_h()
+                    c.animate(app.child("root").child("picker").child("card").child("list"), .Scroll, std.num.max(0.0, std.num.min(middle, most)), motion.SNAP)
+                }
             })
         if trace {
             if !measured { std.sys.Stdio.eprintln("${std.sys.Clock.wall().ns / 1_000_000} frame") }
