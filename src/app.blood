@@ -310,6 +310,8 @@ priv fn App.measure(mut s: App) {
         let most = s.cols[c].name.len() + 2
         // ponytail: the first 400 rows decide the widths; a longer cell further down is cut with an ellipsis.
         for i in 0..std.num.min(s.rows.len(), 400) { if c < s.rows[i].cells.len() { most = std.num.max(most, s.rows[i].cells[c].len()) } }
+        // An age grows while it is on screen, as from `59s` to `4m35s`.
+        if s.cols[c].name == "Age" { most = std.num.max(most, 7) }
         s.wants.push(clamp(most.to_f32() * 6.9 + 18.0, 44.0, 420.0))
     }
 }
@@ -514,6 +516,15 @@ priv fn App.find(mut s: App) {
         for c in s.contexts { all.push(Hit { label: c.name.clone(), hint: "Context", act: .GoContext(c.name.clone()) }) }
     } else {
         if s.pal is .All {
+            if s.selected() is .Some(r) {
+                let k = s.current_kind()
+                let name = s.rows[r].name.clone()
+                if s.has_logs() { all.push(Hit { label: "Open a shell in $name", hint: "S", act: .Ask(.Shell) }) }
+                all.push(Hit { label: "Edit $name", hint: "E", act: .Ask(.Edit) })
+                if k.can_scale() { all.push(Hit { label: "Scale $name", hint: "Action", act: .Ask(.Scale) }) }
+                if k.can_restart() { all.push(Hit { label: "Restart $name", hint: "Action", act: .Ask(.Restart) }) }
+                all.push(Hit { label: "Delete $name", hint: "⌘⌫", act: .Ask(.Delete) })
+            }
             for i in 0..s.kinds.len() {
                 let hint = if s.kinds[i].group.is_empty() { "core" } else { s.kinds[i].group.clone() }
                 all.push(Hit { label: "${s.kinds[i].kind}s", hint, act: .Kind(i) })

@@ -555,6 +555,7 @@ fn ask(s: App, mut v: ui.View<Msg>) {
     scrim(mut v, "ask", std.num.max(s.h * 0.24, 40.0)) { mut v =>
         // Deleting takes a chord, so a stray Enter can't do it.
         v.key(.Enter, ui.Mods { cmd: s.ask is .Delete }, .Yes)
+        if s.ask is .Scale { v.key(.Up, ui.Mods {}, .Replicas(1)); v.key(.Down, ui.Mods {}, .Replicas(-1)) }
         v.col("c", ui.Box { gap: 11.0, pad: ui.Insets.all(20.0) }) { mut v =>
             v.text("t", title, text_style(mut v, ink(), 16.0, ui.FACE_SEMIBOLD))
             v.describe_heading()

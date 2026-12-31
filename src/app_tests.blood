@@ -1,0 +1,149 @@
+namespace bloodlens
+
+fn row(uid: str, name: str, status: str) -> Row {
+    Row { uid: uid.clone(), ns: "shop", name: name.clone(), created: 1, cells: [name.clone(), status.clone()], hay: "$name shop ${lower(status)}" }
+}
+
+/// Connected to a test cluster, with three pods listed.
+fn ready() -> App {
+    let s = App { mono: 5, wall: 100 }
+    s.update(.GoContext("test"))
+    s.apply(.Connected { ctx: "test", ms: 1 })
+    let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Status", wide: false }]
+    let rows: Vec<Row> = [row("1", "web-10", "Running"), row("2", "web-9", "Pending"), row("3", "db", "Running")]
+    s.apply(.Page { id: s.table, page: Page { cols: move cols, rows: move rows, rv: "1" }, first: true, last: true })
+    s.out.clear()
+    s
+}
+
+fn names(s: App) -> str {
+    let out: Vec<str> = []
+    for i in s.shown { out.push(s.rows[i].name.clone()) }
+    std.text.join(out, " ")
+}
+
+fn change(verb: Verb, move r: Row) -> Vec<Change> { [Change { verb, page: Page { rows: [move r] } }] }
+
+fn runs(s: App) -> u64 {
+    let n: u64 = 0
+    for c in s.out { if c is .Run { .. } { n += 1 } }
+    n
+}
+
+test "a watch updates, adds and deletes rows in place" {
+    let s = ready()
+    assert names(s) == "db web-10 web-9"
+    s.apply(.Changes { id: s.table, items: change(.Modified, row("2", "web-9", "Running")) })
+    s.apply(.Changes { id: s.table, items: change(.Deleted, row("1", "web-10", "")) })
+    s.apply(.Changes { id: s.table, items: change(.Added, row("4", "api", "Running")) })
+    assert names(s) == "api db web-9"
+    // The row that filled the deleted one's place is still found by its id.
+    s.apply(.Changes { id: s.table, items: change(.Deleted, row("3", "db", "")) })
+    assert names(s) == "api web-9" && s.by_uid.len() == 2
+}
+
+test "events of a stream that was replaced are ignored" {
+    let s = ready()
+    let old = s.table
+    s.update(.Kind(1))
+    s.apply(.Changes { id: old, items: change(.Added, row("9", "ghost", "")) })
+    assert s.rows.len() == 0 && s.loading
+}
+
+test "the filter needs every word, and sorting cycles up, down, off" {
+    let s = ready()
+    s.update(.Filter("WEB run"))
+    assert names(s) == "web-10"
+    s.update(.Filter(""))
+    s.update(.Sort(1))
+    assert names(s) == "web-9 db web-10"
+    s.update(.Sort(1))
+    assert names(s) == "db web-10 web-9"
+    s.update(.Sort(1))
+    assert s.sort is .None
+}
+
+test "nothing is changed while locked, and a new cluster locks again" {
+    let s = ready()
+    s.update(.Move(0))
+    s.update(.Ask(.Delete))
+    assert s.ask is .Unlock && runs(s) == 0
+    s.update(.Back)
+    // Even a stray yes to a delete can't get past the lock.
+    s.ask = .Delete
+    s.update(.Yes)
+    assert runs(s) == 0
+    s.update(.Ask(.Delete)); s.update(.Yes)
+    assert s.unlocked && s.ask is .Delete && runs(s) == 0
+    s.update(.Yes)
+    assert runs(s) == 1
+    let last = s.out[s.out.len() - 1].clone()
+    if last is .Run { args, .. } { assert std.text.join(args, " ") == "delete --wait=false pods/db --namespace=shop" } else { assert false }
+    s.update(.GoContext("prod"))
+    assert !s.unlocked && s.sel.is_empty() && s.rows.len() == 0
+}
+
+test "locking closes an open shell" {
+    let s = ready()
+    s.update(.Move(0)); s.update(.Ask(.Shell)); s.update(.Yes)
+    assert s.pane is .Some(_) && s.term_start.len() > 0 && s.term_start[1] == "--context=test"
+    s.update(.Lock)
+    assert s.pane is .None && s.term_stop && !s.open
+}
+
+test "a secret is masked until asked for, and forgotten when closed" {
+    let s = ready()
+    s.kind = s.kinds.find_index({ k => k.resource == "secrets" }) ?? 0
+    s.update(.Move(0)); s.update(.Open); s.update(.Show(.Yaml))
+    s.apply(.Doc { id: s.text_id, body: "data:\n  pw: c2VjcmV0\nkind: Secret\n" })
+    assert !std.text.join(s.text.lines, "").contains("c2VjcmV0")
+    s.update(.Reveal)
+    assert std.text.join(s.text.lines, "").contains("c2VjcmV0")
+    s.update(.Back)
+    assert s.raw.is_empty() && s.text.lines.len() == 0 && !s.reveal
+}
+
+test "long lines wrap between characters and lose nothing" {
+    let out: Vec<Piece> = []
+    wrap("abcdé€fg", 0, 3, mut out)
+    assert out.len() == 3 && out[0].to == 3 && out[1].from == 3 && out[1].to == 9 && out[2].to == 11
+    let empty: Vec<Piece> = []
+    wrap("", 4, 3, mut empty)
+    assert empty.len() == 1 && empty[0].line == 4
+}
+
+test "columns fit the width, and the name goes last" {
+    let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "A", wide: false }, Col { name: "B", wide: false }, Col { name: "C", wide: true }]
+    let wide = fit_cols(cols, [300.0, 100.0, 100.0, 100.0], 900.0)
+    assert wide[3] == 100.0 && wide[0] == 460.0
+    let tight = fit_cols(cols, [300.0, 100.0, 100.0, 100.0], 400.0)
+    assert tight[0] >= 180.0 && tight[1] == 100.0 && tight[3] == 0.0
+    assert tight[0] + tight[1] + tight[2] <= 400.0
+}
+
+test "kinds are named in the plural" {
+    assert plural("Pod") == "Pods" && plural("Ingress") == "Ingresses" && plural("NetworkPolicy") == "NetworkPolicies"
+    assert plural("EndpointSlice") == "EndpointSlices" && plural("Gateway") == "Gateways"
+}
+
+test "every screen draws, and a thousand rows draw only what shows" {
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    defer w.close()
+    let sh = ui.FakeShell {}
+    let s = App {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    s = ready()
+    let rows: Vec<Row> = []
+    for i in 0..1000 { rows.push(row("u$i", "pod-$i", "Running")) }
+    s.apply(.Page { id: s.table, page: Page { rows: move rows }, first: false, last: true })
+    s.update(.Move(0))
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.node_count() < 700
+    for open in [Msg.Open, Msg.Show(.Yaml), Msg.OpenPal(.All), Msg.Ask(.Unlock)] {
+        s.update(open.clone())
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.node_count() > 20
+    }
+}
