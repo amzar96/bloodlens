@@ -1,11 +1,11 @@
 # Bloodlens
 
 A small, fast Kubernetes desktop app for macOS, written in [Blood](https://github.com/anomalyco/blood).
-It covers the daily work of Freelens: browse, filter, read logs, open a shell, edit, scale, restart, delete.
+It covers the daily work of Lens and Freelens.
 
 ## Run
 
-You need Blood 0.0.26 and `kubectl`.
+You need Blood 0.0.26 and `kubectl`. The Helm pages also need `helm` (3 or 4).
 
 ```sh
 ./bundle.sh && open dist/Bloodlens.app     # or: blood build --release -o bloodlens && ./bloodlens [context]
@@ -23,6 +23,26 @@ you stay on this page and see why.
 
 Only add kubeconfig files you trust: a kubeconfig can name a program that `kubectl` runs to sign in.
 
+## What it does
+
+| Area | Features |
+|---|---|
+| Lists | Every kind the cluster has, custom resources too. Live updates, filter, sort, tick several rows and act on them at once |
+| Overview | CPU, memory, network, health of all workloads, recent warnings |
+| Details | Charts, containers, probes, conditions, events, certificates, and links to every related object |
+| Logs | All pods of a workload in one view, by time. Pick a container, find, show times, see the run before a crash, save to a file |
+| Terminals | Tabs for your own shell on this cluster, a pod, a debug container or a node |
+| Changes | Create from a template, edit YAML with colors and undo, delete, scale, restart, roll back |
+| Jobs and nodes | Run a CronJob now, suspend, resume, cordon, drain |
+| Port forwards | Open a port of a pod or service on this Mac. It reconnects by itself after a rollout |
+| Helm | Releases, history, values and manifest. Install, upgrade, roll back, uninstall, add chart repositories |
+| GitOps | Argo CD (sync, refresh), Argo Rollouts (promote, abort), Flux (sync, suspend, resume) |
+| Add-ons | KEDA and Karpenter under Autoscaling. External Secrets with sync |
+| Favorites | Right-click a kind in the sidebar to keep it at the top |
+
+CPU and memory in tables come from metrics-server. Charts of the past hour come from Prometheus, which
+the app finds by its usual service names. Without Prometheus, charts start when you connect.
+
 ## Keys
 
 | Key | Does |
@@ -33,6 +53,9 @@ Only add kubeconfig files you trust: a kubeconfig can name a program that `kubec
 | ⌘N, ⌘O | In a cluster: switch namespace, switch cluster |
 | Right-click a row | Everything you can do to it |
 | /, ⌘F | Filter. Every word must match |
+| Space, Shift with ↑ ↓, ⌘A | Mark rows, to act on several at once |
+| ⌘T, ⌘J, ⌘W | New terminal, fold the tabs below, close a tab (or the window when no tab is open) |
+| ⌘S | Save what the editor holds |
 | ↑ ↓ or j k, Enter, Esc | Move, open, close |
 | o, y, l, s, e | Overview, YAML, logs, shell, edit |
 | ⌘C | Copy the name, or the YAML or log on screen |
@@ -43,8 +66,11 @@ Only add kubeconfig files you trust: a kubeconfig can name a program that `kubec
 - The app never reads your credentials and makes no TLS connection of its own. `kubectl` does both.
 - All reads go through one `kubectl proxy` on a private Unix socket (folder mode 0700, no TCP port).
   That proxy refuses POST, PUT, PATCH, DELETE and CONNECT.
-- Every cluster starts read-only. Delete, edit, scale, restart and shell work only after you unlock,
-  and the lock returns when you switch cluster or quit.
+- Every cluster starts read-only. Every change, terminal and port forward needs you to unlock first.
+  Locking again closes terminals and port forwards. The lock returns when you switch cluster or quit.
+- Changes run as single `kubectl` or `helm` commands, with your own cluster permissions.
+- Port forwards listen on 127.0.0.1 only, and end with the app.
+- A terminal for the cluster is your own shell. It can do anything you can do in Terminal.app.
 - Secret values are hidden until you ask for them, and dropped when you close the panel.
 - The app remembers file paths and pinned names in `~/Library/Application Support/Bloodlens/settings.tsv`.
   It never copies or changes a kubeconfig.
@@ -52,7 +78,10 @@ Only add kubeconfig files you trust: a kubeconfig can name a program that `kubec
 
 ## Limits
 
-- Not covered: Helm, metrics (CPU and memory), port forwarding, extensions, creating objects, multi-select.
+- Not covered: extensions, cloud account discovery, AI chat, cost figures, a light theme.
+- Argo CD, Flux, KEDA and External Secrets were tested with sample objects, without the real controllers.
+  Argo Rollouts and Karpenter are untested.
+- The Values tab and a release's own values show as Helm keeps them. Don't put passwords in Helm values.
 - Blood is pre-alpha and its maker says not to use it in production. Try this on test clusters first.
 - macOS only so far. The app is signed for the Mac that built it.
 
