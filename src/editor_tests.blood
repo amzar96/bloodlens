@@ -1,0 +1,42 @@
+namespace bloodlens
+
+fn walk(mut e: Editor, to: Go, extend: bool) { e.apply(.Go { to, extend }) }
+
+test "typing, new lines and undo" {
+    let e = Editor.of("spec:")
+    walk(mut e, .End, false)
+    e.apply(.Enter)
+    assert e.text() == "spec:\n  "
+    e.apply(.Type("a")); e.apply(.Type("b"))
+    assert e.text() == "spec:\n  ab"
+    e.apply(.Undo)
+    assert e.text() == "spec:\n  "
+    e.apply(.Redo)
+    assert e.text() == "spec:\n  ab" && e.caret == Spot { line: 1, at: 4 }
+    walk(mut e, .Home, false)
+    e.apply(.Back)
+    assert e.text() == "spec:\nab"
+    walk(mut e, .Home, false); e.apply(.Back)
+    assert e.text() == "spec:ab"
+}
+
+test "a selection over lines is copied, replaced and pasted" {
+    let e = Editor.of("one\ntwo\nthree")
+    walk(mut e, .Right, false)
+    walk(mut e, .Down, true); walk(mut e, .Down, true)
+    assert e.selected() == "ne\ntwo\nt"
+    e.apply(.Type("X\nY"))
+    assert e.text() == "oX\nYhree" && e.caret == Spot { line: 1, at: 1 }
+    e.apply(.All); e.apply(.Del)
+    assert e.text() == "" && e.lines.len() == 1
+}
+
+test "the caret never lands inside a character" {
+    let e = Editor.of("é日x\nab")
+    walk(mut e, .Right, false); walk(mut e, .Right, false)
+    assert e.caret.at == 5 && column(e.lines[0], 5) == 2
+    walk(mut e, .Down, false)
+    assert e.caret == Spot { line: 1, at: 2 }
+    walk(mut e, .Up, false); e.apply(.Back)
+    assert e.text() == "éx\nab"
+}

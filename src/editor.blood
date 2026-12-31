@@ -1,0 +1,253 @@
+/// A plain-text editor for YAML: lines, a caret, a selection and undo. No drawing and no I/O.
+/// Positions are a line and a byte in it, always at the start of a character.
+namespace bloodlens
+
+@derive(Copy, Eq, Show)
+pub struct Spot { line: u64, at: u64 }
+
+priv struct Snap { text: str, caret: Spot }
+
+/// Undo steps kept.
+const UNDO_KEEP: u64 = 200
+
+pub struct Editor {
+    lines: Vec<str> = [""]
+    caret: Spot = Spot { line: 0, at: 0 }
+    /// The other end of the selection.
+    from: Option<Spot> = .None
+    /// Column that Up and Down try to keep.
+    want: u64 = 0
+    y: f32 = 0.0
+    dirty: bool = false
+    // ponytail: each step holds the whole text, fine for a manifest; keep only the changed lines if anyone edits megabytes.
+    undo: Vec<Snap> = []
+    redo: Vec<Snap> = []
+    /// Typing on without a pause is one undo step.
+    typing: bool = false
+    /// The mouse button is down in the text.
+    held: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Go { Left, Right, Up, Down, Home, End, Top, Bottom, Page(i64), WordLeft, WordRight }
+
+pub enum Edit {
+    Type(str)
+    Enter
+    Tab
+    Back
+    Del
+    Go { to: Go, extend: bool }
+    Click { spot: Spot, extend: bool }
+    Line(u64)
+    Release
+    All
+    Undo
+    Redo
+}
+
+fn is_before(a: Spot, b: Spot) -> bool { a.line < b.line || (a.line == b.line && a.at < b.at) }
+
+pub fn Editor.of(text: str) -> Editor {
+    let e = Editor {}
+    e.fill(text)
+    e
+}
+
+priv fn Editor.fill(mut e: Editor, text: str) {
+    e.lines.clear()
+    for l in text.replace("\r\n", "\n").split("\n") { e.lines.push(l.clone()) }
+    if e.lines.len() == 0 { e.lines.push("") }
+}
+
+pub fn Editor.text(e: Editor) -> str { std.text.join(e.lines, "\n") }
+
+/// The selection in reading order, or nothing when it is empty.
+pub fn Editor.span(e: Editor) -> Option<(Spot, Spot)> {
+    let .Some(f) = e.from else { return .None }
+    if f == e.caret { return .None }
+    .Some(if is_before(f, e.caret) { (f, e.caret) } else { (e.caret, f) })
+}
+
+pub fn Editor.selected(e: Editor) -> str {
+    let .Some((a, b)) = e.span() else { return "" }
+    if a.line == b.line { return e.lines[a.line][a.at..b.at].clone() }
+    let out = e.lines[a.line][a.at..e.lines[a.line].len()].clone()
+    for i in a.line + 1..b.line { out.push("\n"); out.push(e.lines[i]) }
+    out.push("\n"); out.push(e.lines[b.line][0..b.at])
+    out
+}
+
+priv fn Editor.keep(mut e: Editor) {
+    e.undo.push(Snap { text: e.text(), caret: e.caret })
+    if e.undo.len() > UNDO_KEEP { e.undo.drop_front(1) }
+    e.redo.clear()
+    e.dirty = true
+}
+
+/// Replaces the selection, if any, by `text`.
+priv fn Editor.put(mut e: Editor, text: str) {
+    let (a, b) = e.span() ?? (e.caret, e.caret)
+    let tail = e.lines[b.line][b.at..e.lines[b.line].len()].clone()
+    let new: Vec<str> = []
+    for l in text.replace("\r\n", "\n").split("\n") { new.push(l.clone()) }
+    let lines: Vec<str> = []
+    for i in 0..a.line { lines.push(e.lines[i].clone()) }
+    let at: u64 = 0
+    for i in 0..new.len() {
+        let l = if i == 0 { "${e.lines[a.line][0..a.at]}${new[0]}" } else { new[i].clone() }
+        if i + 1 == new.len() { at = l.len(); l.push(tail) }
+        lines.push(l)
+    }
+    for i in b.line + 1..e.lines.len() { lines.push(e.lines[i].clone()) }
+    e.lines = move lines
+    e.caret = Spot { line: a.line + new.len() - 1, at }
+    e.from = .None
+}
+
+priv fn prev(l: str, at: u64) -> u64 {
+    let b: [u8] = l
+    let i = at - 1
+    while i > 0 && b[i] >= 128 && b[i] < 192 { i -= 1 }
+    i
+}
+priv fn next(l: str, at: u64) -> u64 {
+    let b: [u8] = l
+    let i = at + 1
+    while i < b.len() && b[i] >= 128 && b[i] < 192 { i += 1 }
+    i
+}
+
+/// How many characters precede byte `at`.
+pub fn column(l: str, at: u64) -> u64 {
+    let b: [u8] = l
+    let n: u64 = 0
+    for i in 0..std.num.min(at, b.len()) { if b[i] < 128 || b[i] >= 192 { n += 1 } }
+    n
+}
+/// The byte where character number `col` starts, or the end of a shorter line.
+pub fn byte_at(l: str, col: u64) -> u64 {
+    let i: u64 = 0
+    for _ in 0..col { if i >= l.len() { break }; i = next(l, i) }
+    i
+}
+
+priv fn wordy(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
+
+priv fn Editor.target(e: Editor, to: Go) -> Spot {
+    let c = e.caret
+    let l = e.lines[c.line].clone()
+    let b: [u8] = l
+    let last = e.lines.len() - 1
+    match to {
+        .Left => if c.at > 0 { Spot { line: c.line, at: prev(l, c.at) } } else if c.line > 0 { Spot { line: c.line - 1, at: e.lines[c.line - 1].len() } } else { c }
+        .Right => if c.at < l.len() { Spot { line: c.line, at: next(l, c.at) } } else if c.line < last { Spot { line: c.line + 1, at: 0 } } else { c }
+        .WordLeft => {
+            if c.at == 0 { return e.target(.Left) }
+            let i = c.at
+            while i > 0 && !wordy(b[i - 1]) { i -= 1 }
+            while i > 0 && wordy(b[i - 1]) { i -= 1 }
+            Spot { line: c.line, at: i }
+        }
+        .WordRight => {
+            if c.at == l.len() { return e.target(.Right) }
+            let i = c.at
+            while i < l.len() && !wordy(b[i]) { i += 1 }
+            while i < l.len() && wordy(b[i]) { i += 1 }
+            Spot { line: c.line, at: i }
+        }
+        // First to the text, then to the edge, as code editors do.
+        .Home => { let lead = l.len() - l.trim_start().len(); Spot { line: c.line, at: if c.at == lead { 0 } else { lead } } }
+        .End => Spot { line: c.line, at: l.len() }
+        .Top => Spot { line: 0, at: 0 }
+        .Bottom => Spot { line: last, at: e.lines[last].len() }
+        .Up => e.vertical(-1)
+        .Down => e.vertical(1)
+        .Page(n) => e.vertical(n)
+    }
+}
+
+priv fn Editor.vertical(e: Editor, by: i64) -> Spot {
+    let to = std.num.max(0, std.num.min(e.caret.line.to_i64() + by, e.lines.len().to_i64() - 1)).to_u64()
+    Spot { line: to, at: byte_at(e.lines[to], e.want) }
+}
+
+pub fn Editor.apply(mut e: Editor, move what: Edit) {
+    let typing = what is .Type(_)
+    let tall = false
+    match move what {
+        .Type(t) => { if !e.typing || t == " " || e.span() is .Some(_) { e.keep() }; e.put(t) }
+        .Enter => {
+            e.keep()
+            // The next line starts where this one does, and one step deeper after `key:`.
+            let l = e.lines[e.caret.line][0..e.caret.at].clone()
+            let lead = l.len() - l.trim_start().len()
+            let pad = l[0..lead].clone()
+            if l.trim_end().ends_with(":") { pad.push("  ") }
+            e.put("\n$pad")
+        }
+        .Tab => { e.keep(); e.put("  ") }
+        .Back => {
+            if e.span() is .None {
+                if e.caret == (Spot { line: 0, at: 0 }) { return }
+                let l = e.lines[e.caret.line][0..e.caret.at].clone()
+                // In the indent, a step goes at once.
+                let to = if l.len() >= 2 && l.trim().is_empty() && l.ends_with("  ") { Spot { line: e.caret.line, at: e.caret.at - 2 } } else { e.target(.Left) }
+                e.from = .Some(to)
+            }
+            e.keep(); e.put("")
+        }
+        .Del => {
+            if e.span() is .None {
+                let to = e.target(.Right)
+                if to == e.caret { return }
+                e.from = .Some(to)
+            }
+            e.keep(); e.put("")
+        }
+        .Go { to, extend } => {
+            tall = to is .Up || to is .Down || to is .Page(_)
+            let spot = match e.span() {
+                // Left and Right first leave the selection by its own ends.
+                .Some((a, b)) => if !extend && to is .Left { a } else if !extend && to is .Right { b } else { e.target(to) }
+                .None => e.target(to)
+            }
+            e.reach(spot, extend)
+        }
+        .Click { spot, extend } => {
+            let line = std.num.min(spot.line, e.lines.len() - 1)
+            e.reach(Spot { line, at: std.num.min(spot.at, e.lines[line].len()) }, extend)
+            e.held = true
+        }
+        .Line(n) => { e.from = .Some(Spot { line: n, at: 0 }); e.caret = Spot { line: n, at: e.lines[n].len() } }
+        .Release => { e.held = false; return }
+        .All => { e.from = .Some(Spot { line: 0, at: 0 }); e.caret = e.target(.Bottom) }
+        .Undo => {
+            let s = try { e.undo.pop()? } catch { NotFound {} => return }
+            e.redo.push(Snap { text: e.text(), caret: e.caret })
+            e.fill(s.text); e.caret = s.caret; e.from = .None
+        }
+        .Redo => {
+            let s = try { e.redo.pop()? } catch { NotFound {} => return }
+            e.undo.push(Snap { text: e.text(), caret: e.caret })
+            e.fill(s.text); e.caret = s.caret; e.from = .None
+        }
+    }
+    e.typing = typing
+    if !tall { e.want = column(e.lines[e.caret.line], e.caret.at) }
+}
+
+priv fn Editor.reach(mut e: Editor, to: Spot, extend: bool) {
+    if !extend { e.from = .None } else if e.from is .None { e.from = .Some(e.caret) }
+    e.caret = to
+}
+
+/// Scrolls so the caret shows in a view `h` points high.
+pub fn Editor.follow(mut e: Editor, h: f32) {
+    let top = e.caret.line.to_f32() * LINE_H
+    if top < e.y { e.y = top }
+    if top + LINE_H > e.y + h { e.y = top + LINE_H - h }
+}
+pub fn Editor.scroll(mut e: Editor, dy: f32, h: f32) {
+    e.y = std.num.max(0.0, std.num.min(e.y + dy, std.num.max(e.lines.len().to_f32() * LINE_H + 8.0 - h, 0.0)))
+}
