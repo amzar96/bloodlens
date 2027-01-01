@@ -28,8 +28,13 @@ cat > "$app/Info.plist" <<'P'
 <key>CFBundleIconFile</key><string>Bloodlens</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>BUILD</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 P
+sed -i '' "s/BUILD/$(date +%Y%m%d%H%M%S)/" "$app/Info.plist"
 codesign --force --sign - dist/Bloodlens.app
+# macOS keeps showing the icon it knew for this path until it is told to look again.
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f dist/Bloodlens.app
+touch dist/Bloodlens.app
 echo "Built dist/Bloodlens.app"
