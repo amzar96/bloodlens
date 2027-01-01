@@ -1,31 +1,97 @@
-# Bloodlens
+<p align="center"><img src="icon.svg" width="160" alt="Bloodlens logo: a drop of blood that holds a camera lens"></p>
 
-A small, fast Kubernetes desktop app for macOS, written in [Blood](https://github.com/anomalyco/blood).
-It covers the daily work of Lens and Freelens.
+<h1 align="center">Bloodlens</h1>
 
-## Run
+<p align="center">A small, fast Kubernetes desktop app for macOS, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</p>
 
-You need Blood 0.0.26 and `kubectl`. The Helm pages also need `helm` (3 or 4).
+Bloodlens does the daily work of Lens and Freelens.
+Blood is pre-alpha, and its maker says not to use it in production. Use test clusters first.
+
+## Why try Bloodlens
+
+- **It starts fast.** The first frame shows in 0.21 to 0.33 seconds on an Apple M4 Pro. The first start after a build took 0.72 seconds.
+- **It is small.** The app uses 5 MB on disk. It does not contain a web browser.
+- **It is safe by default.** Each cluster starts read-only. You must unlock a cluster before you can change it.
+- **It has no paid plan.** Security reports, GitOps, split tabs and cloud search are in the app. In Lens, these need a paid plan.
+- **It is private.** There is no account, no usage data and no update check.
+- **It works with large lists.** We deleted 5,000 pods at once in a test. The app dropped no frames in the traces that we read.
+
+Use Freelens or Lens if you need Windows, Linux, extensions, or a mature product.
+
+## Comparison
+
+We checked this table on 1 January 2027.
+
+| | Bloodlens | Freelens 2.2.0 | Lens |
+|---|---|---|---|
+| Price | No paid plan | Free | Free Personal plan with limits [1]. Plus costs $25 a month, paid yearly |
+| Source code | Public, no license yet | Public, MIT | Not checked |
+| Systems | macOS | macOS, Windows, Linux | macOS, Windows, Linux |
+| Built with | Blood, native window | TypeScript, Electron | Not checked |
+| Size | 5 MB app, 3 MB as a zip | 205 MB download (macOS arm64) | Not checked |
+| Account | Not necessary | Not necessary | Necessary to activate |
+| `kubectl` and `helm` | You install them | In the app | Not checked |
+| Helm releases and charts | Yes | Yes | Yes |
+| Pinned clusters (hotbar) | Yes | Yes | Paid plan |
+| Show and revert YAML edits | Yes | Not found | Paid plan |
+| Split tabs and more windows | Yes | Not found | Paid plan |
+| Vulnerability reports (Trivy Operator) | Yes | Not found | Paid plan |
+| Flux | Yes | Extension | Paid plan |
+| Argo CD | Yes | Not found | Paid plan |
+| External Secrets | Yes | Extension | Paid plan |
+| KEDA and Karpenter | Yes | Extension | Paid plan (Autoscaling) |
+| Find clusters in AWS, Azure, Google Cloud | Yes | Not found | Paid plan |
+| Extensions | No | Yes | Paid plan |
+| AI chat | No | Extension | Paid plan |
+| Cost figures | No | Not found | Paid plan |
+
+[1] An organization with more than $10 million in yearly revenue or funding must buy a plan.
+
+- "Not found" means that we searched the Freelens 2.2.0 source code and its official extensions. Other extensions can add these features.
+- We did not measure the start time of Freelens or Lens.
+- Some Bloodlens features have had few tests. Read [Limits](#limits).
+
+Sources: [Freelens 2.2.0](https://github.com/freelensapp/freelens/releases/tag/v2.2.0),
+[Freelens repositories](https://github.com/orgs/freelensapp/repositories),
+[Lens prices](https://lenshq.io/pricing),
+[Lens activation](https://docs.lenshq.io/k8slens/getting-started/activate-lens-desktop/),
+[Lens systems](https://docs.lenshq.io/k8slens/getting-started/install-lens/).
+
+## Install
+
+You need these tools:
+
+- Blood 0.0.26
+- `kubectl`
+- `helm` 3 or 4, for the Helm pages only
+
+Build the app and open it:
 
 ```sh
-./bundle.sh && open dist/Bloodlens.app     # or: blood build --release -o bloodlens && ./bloodlens [context]
+git clone https://github.com/laksamanakeris/bloodlens && cd bloodlens
+./bundle.sh && open dist/Bloodlens.app
+```
+
+Run the tests:
+
+```sh
 blood test
 ```
 
 ## Clusters
 
-The first page lists every cluster in your kubeconfig. Click one to connect. If it can't be reached,
-you stay on this page and see why.
+The first page shows each cluster in your kubeconfig. Click a cluster to connect.
+If the connection fails, the app stays on this page and shows the cause.
 
-- **Add kubeconfig** adds more files. Two files may use the same context name.
-- **Find in cloud** looks for clusters in AWS, Azure and Google Cloud with the sign-ins that `aws`, `az`
-  and `gcloud` already have. For AWS it looks in each profile's own region.
-- The strip on the left holds pinned clusters. A cluster is pinned the first time it connects.
-- **All clusters** at the top left takes you back. The connection stays open until you disconnect.
+- **Add kubeconfig** adds more files. Two files can use the same context name.
+- **Find in cloud** finds clusters in AWS, Azure and Google Cloud. It uses your `aws`, `az` and `gcloud` sign-ins.
+  For AWS, it looks only in the region of each profile.
+- The strip on the left holds pinned clusters. The app pins a cluster when it connects for the first time.
+- **All clusters** at the top left goes back to this page. The connection stays open until you disconnect.
 
-Only add kubeconfig files you trust: a kubeconfig can name a program that `kubectl` runs to sign in.
+**Warning:** Add only kubeconfig files that you trust. A kubeconfig can name a program, and `kubectl` runs that program to sign in.
 
-## What it does
+## Features
 
 | Area | Features |
 |---|---|
@@ -45,8 +111,9 @@ Only add kubeconfig files you trust: a kubeconfig can name a program that `kubec
 | Favorites | Right-click a kind in the sidebar to keep it at the top |
 | Sizes | Drag the edge of the sidebar, the details panel, the tabs below or a column. Double-click an edge for its usual size. The app remembers them |
 
-CPU and memory in tables come from metrics-server. Charts of the past hour come from Prometheus, which
-the app finds by its usual service names. Without Prometheus, charts start when you connect.
+- CPU and memory in tables come from metrics-server.
+- Charts of the past hour come from Prometheus. The app finds Prometheus by its usual service names.
+- Without Prometheus, charts start when you connect.
 
 ## Keys
 
@@ -71,35 +138,33 @@ the app finds by its usual service names. Without Prometheus, charts start when 
 
 ## Security
 
-- The app never reads your credentials and makes no TLS connection of its own. `kubectl` does both.
-- All reads go through one `kubectl proxy` on a private Unix socket (folder mode 0700, no TCP port).
-  That proxy refuses POST, PUT, PATCH, DELETE and CONNECT.
-- Every cluster starts read-only. Every change, terminal and port forward needs you to unlock first.
-  Locking again closes terminals and port forwards. The lock returns when you switch cluster or quit.
-- Changes run as single `kubectl` or `helm` commands, with your own cluster permissions.
-- Port forwards listen on 127.0.0.1 only, and end with the app.
-- A terminal for the cluster is your own shell. It can do anything you can do in Terminal.app.
-- Secret values are hidden until you ask for them, and dropped when you close the panel.
-- The app remembers file paths, pinned names and sizes in `~/Library/Application Support/Bloodlens/settings.tsv`.
-  It never changes your kubeconfig.
-- **Find in cloud** only reads from the cloud. It writes what it finds to `clouds` in that same folder, which only
-  you can read. Files for Azure may hold a sign-in, so delete them there when you no longer need them.
-- The app sends nothing to its maker: no account, no usage data, no update check.
-- The proxy stops when the app stops, even after a crash.
+- The app does not read the credentials in your kubeconfig. It makes no TLS connection. `kubectl` does both.
+- All reads go through one `kubectl proxy` on a private Unix socket. The folder mode is 0700, and there is no TCP port.
+- That proxy refuses POST, PUT, PATCH, DELETE and CONNECT.
+- Each cluster starts read-only. You must unlock it before a change, a terminal or a port forward.
+- When you lock a cluster, its terminals and port forwards close. The lock returns when you switch cluster or quit.
+- Each change is one `kubectl` or `helm` command. It uses your own cluster permissions.
+- Port forwards listen on 127.0.0.1 only. They end when the app ends.
+- A cluster terminal is your own shell. It can do all that you can do in Terminal.app.
+- The app hides secret values until you ask for them. It drops them when you close the panel.
+- The app keeps file paths, pinned names and sizes in `~/Library/Application Support/Bloodlens/settings.tsv`.
+  It does not change your kubeconfig.
+- **Find in cloud** only reads from the cloud. It writes the results to `clouds` in the same folder. Only you can read them.
+- **Caution:** Cloud files for Azure can hold a sign-in. Delete them when you do not need them.
+- The proxy stops when the app stops, also after a crash.
 
 ## Limits
 
-- Not covered: extensions, AI chat, cost figures, team accounts, a light theme.
-- Argo CD, Flux, KEDA and External Secrets were tested with sample objects, without the real controllers.
-  Argo Rollouts and Karpenter are untested.
-- **Find in cloud** was tested with the real `aws` tool against a stand-in server. `az` and `gcloud` are untested.
-- The Values tab and a release's own values show as Helm keeps them. Don't put passwords in Helm values.
-- Blood is pre-alpha and its maker says not to use it in production. Try this on test clusters first.
-- macOS only so far. The app is signed for the Mac that built it.
+- These features are not in the app: extensions, AI chat, cost figures, team accounts, a light theme.
+- We tested Argo CD, Flux, KEDA and External Secrets with sample objects only. We did not use the real controllers.
+- We did not test Argo Rollouts and Karpenter.
+- We tested **Find in cloud** with the real `aws` tool and a fake server. We did not test the real `az` and `gcloud`.
+- The **Values** tab shows Helm values as Helm keeps them. Do not put passwords in Helm values.
+- The app runs on macOS only. Its signature is valid only on the Mac that built it.
 
 ## How it works
 
-`src/engine.blood` runs on its own thread and owns the proxy, the sockets and all JSON parsing.
-`src/app.blood` holds the state, `src/view.blood` draws it, and neither does I/O.
-Lists use the server's Table format, so custom resources work with no extra code.
-`BLOODLENS_TRACE=1` prints launch times.
+- `src/engine.blood` runs on its own thread. It owns the proxy, the sockets and the JSON parser.
+- `src/app.blood` holds the state. `src/view.blood` draws the state. Neither file does I/O.
+- Lists use the Table format of the server. Thus, custom resources need no extra code.
+- `BLOODLENS_TRACE=1` prints the start times.
