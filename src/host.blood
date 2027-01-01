@@ -124,8 +124,8 @@ pub fn win_glyph(name: str) -> str {
         "arrow.uturn.left" => "\u{E7A7}"
         "sun.max" => "\u{E706}"
         "moon" => "\u{E708}"
-        "chevrons.up" => "\u{E70E}"
-        "chevrons.down" => "\u{E70D}"
+        "chevron.up.2" => "\u{E70E}"
+        "chevron.down.2" => "\u{E70D}"
         _ => ""
     }
 }

@@ -582,8 +582,8 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
             v.row("fold", ui.Box { h: .Fixed(29.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                 v.text("t", "Sections", text_style(mut v, muted(s), 11.0, ui.FACE_SEMIBOLD))
                 v.spacer("s", .Fill, .Hug)
-                tool(s, mut v, "fold_all", "chevrons.up", "Collapse all sections", muted(s), .FoldAll(true))
-                tool(s, mut v, "unfold_all", "chevrons.down", "Expand all sections", muted(s), .FoldAll(false))
+                tool(s, mut v, "fold_all", "chevron.up.2", "Collapse all sections", muted(s), .FoldAll(true))
+                tool(s, mut v, "unfold_all", "chevron.down.2", "Expand all sections", muted(s), .FoldAll(false))
             }
             if s.stars.len() > 0 {
                 v.row("stars", ui.Box { h: .Fixed(29.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", "Favorites", text_style(mut v, muted(s), 11.0, ui.FACE_SEMIBOLD)) }
@@ -808,7 +808,7 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
             let c = s.order[pos]
             if c == NS_COL {
                 if ns_w <= 0.0 { continue }
-                v.col_at("col", c, ui.Box { w: .Fixed(ns_w), h: .Fixed(22.0) }) { mut v =>
+                v.row_at("col", c, ui.Box { w: .Fixed(ns_w), h: .Fixed(22.0), align: .Center }) { mut v =>
                     v.text_box("t", cut(mut v, "Namespace", ns_w - 12.0, hf), .Fill, .Hug, plain)
                     v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { col_drag(c, ev) })
                 }

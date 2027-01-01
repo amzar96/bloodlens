@@ -314,10 +314,15 @@ test "the sidebar buttons collapse and expand every section" {
     let s = ready()
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
     let fold = main_id(ui.key("root")).child("side").child("kinds").child("fold")
+    let kind0 = main_id(ui.key("root")).child("side").child("kinds").child("kind").index(0)
     click(mut w, mut s, fold.child("fold_all"))
     for n in 0..SECTIONS.len() { assert s.folded[n] }
+    show(mut w, mut s)
+    assert w.slab.shown.find(kind0) is .None
     click(mut w, mut s, fold.child("unfold_all"))
     for n in 0..SECTIONS.len() { assert !s.folded[n] }
+    show(mut w, mut s)
+    assert w.slab.shown.find(kind0) is .Some(_)
 }
 
 test "a column edge shows a resize cursor before dragging" {
@@ -348,6 +353,17 @@ test "a clickable fact shows a pointer cursor and an arrow" {
     show(mut w, mut s)
     assert w.cursor() == ui.PointerCursor.Pointer
     assert w.slab.shown.find(row.child("l").child("go")) is .Some(_)
+}
+
+test "the namespace header lines up with the other headers" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    let cols = page_id(ui.key("root")).child("cols")
+    let .Some(hi) = w.slab.shown.find(cols.child("col").index(NS_COL).child("t")) else { assert false; return }
+    let .Some(ni) = w.slab.shown.find(cols.child("col").index(0).child("b")) else { assert false; return }
+    let (hr, nr) = (w.slab.shown.presented[hi], w.slab.shown.presented[ni])
+    assert std.f32.abs((hr.y + hr.h / 2.0) - (nr.y + nr.h / 2.0)) < 0.6
 }
 
 test "the namespace column can be resized and keeps its width" {
