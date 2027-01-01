@@ -26,6 +26,17 @@ Blood is pre-alpha, and its maker says not to use it in production. Use test clu
 
 ## Downloads
 
+### Homebrew
+
+```sh
+brew install --cask laksamanakeris/tap/bloodlens
+```
+
+This also installs `kubectl` if it is not there. For a new version, run `brew upgrade --cask bloodlens`.
+At the first start, macOS blocks the app. Do step 4 below.
+
+### Zip file
+
 1. Download `Bloodlens-macos-arm64.zip` from the [latest release](https://github.com/laksamanakeris/bloodlens/releases/latest).
 2. Open the zip, and move `Bloodlens` to the `Applications` folder.
 3. Open `Bloodlens`. macOS blocks it, because the app has no Apple Developer signature.
