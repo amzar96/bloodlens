@@ -94,6 +94,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box { style: root, h: .Fill }) { mut v =>
         if s.at_home() { home(s, mut v) } else { main_view(s, mut v) }
         edges(s, mut v)
+        if s.menu is .Some(_) { ctx_menu(s, mut v) }
         if !(s.pal is .Closed) { palette(s, mut v) }
         if !(s.ask is .None) { ask(s, mut v) }
         if s.toast_until != 0 { toast(s, mut v) }
@@ -134,6 +135,7 @@ fn keys(s: App, mut v: ui.View<Msg>) {
     if s.docks.len() > 0 {
         if s.docks[s.dock].kind is .Edit { v.key(.Char { ch: 's' }, cmd, .Dock(.Save)) }
     }
+    if s.menu is .Some(_) { v.key(.Enter, none, .MenuEnter); return }
     if !(s.ask is .None) || !(s.pal is .Closed) { return }
     v.key(.Char { ch: '/' }, none, .FocusFilter)
     v.key(.Down, none, .Move(1)); v.key(.Up, none, .Move(-1))
@@ -162,13 +164,14 @@ const GRIP: f32 = 8.0
 /// page, so nothing below makes room for it. A double click gives the usual size back.
 fn grip(s: App, mut v: ui.View<Msg>, key: str, at: ui.Rect, flat: bool, sizes: |f32| -> Vec<(str, f32)>) {
     let on = s.grab == key || (s.grab.is_empty() && s.edge == key)
-    let st = v.style(ui.Style { bg: .Some(if on { accent(s) } else { ui.Color.clear() }) })
+    let st = v.style(ui.Style { bg: .Some(if on { accent(s) } else { line(s) }) })
     v.col("e $key", ui.Box { h: .Fill }) { mut v =>
         v.spacer("y", .Fixed(1.0), .Fixed(at.y))
         v.row("r", ui.Box { h: .Fixed(at.h) }) { mut v =>
             v.spacer("x", .Fixed(at.x), .Fixed(1.0))
             v.col("grip", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), align: .Center, justify: .Center }) { mut v =>
-                v.rect("line", ui.Box { style: st, w: .Fixed(if flat { at.w } else { 2.0 }), h: .Fixed(if flat { 2.0 } else { at.h }) })
+                let thick: f32 = if on { 2.0 } else { 1.0 }
+                v.rect("line", ui.Box { style: st, w: .Fixed(if flat { at.w } else { thick }), h: .Fixed(if flat { thick } else { at.h }) })
             }
             v.on_input_masked(ui.InputMask.pointer()) { move e => match e.kind {
                 .Down { button, clicks } => if !(button is .Left) { .Pass } else if clicks == 2 { .Send(.Unsize(if key.contains("/") { key[0..(key.find("/") ?? 0) + 1].clone() } else { key.clone() })) } else { .Send(.Grab(key.clone())) }
@@ -177,6 +180,7 @@ fn grip(s: App, mut v: ui.View<Msg>, key: str, at: ui.Rect, flat: bool, sizes: |
                 .Leave => .Send(.Over(""))
                 _ => .Pass
             } }
+            if flat { v.cursor(.ResizeNS) } else { v.cursor(.ResizeEW) }
         }
     }
 }
@@ -185,7 +189,8 @@ fn edges(s: App, mut v: ui.View<Msg>) {
     let (w, h) = (v.width(), s.h)
     let left = s.left_w()
     let half = GRIP / 2.0
-    grip(s, mut v, "side", ui.Rect { x: left - half, y: 0.0, w: GRIP, h }, false, { x => [("side", x - RAIL_W)] })
+    let side_h = if s.at_home() { h } else { h - BAR_H }
+    grip(s, mut v, "side", ui.Rect { x: left - half, y: 0.0, w: GRIP, h: side_h }, false, { x => [("side", x - RAIL_W)] })
     if s.at_home() { return }
     // The status bar stays below every edge.
     h -= BAR_H
@@ -197,23 +202,34 @@ fn edges(s: App, mut v: ui.View<Msg>) {
     if half_w.len() == 2 && !s.dock_folded && left + half_w[0].1 + half < right { grip(s, mut v, "split", ui.Rect { x: left + half_w[0].1 - half, y: low + DOCK_BAR, w: GRIP, h: s.dock_h() - DOCK_BAR }, false, { x => [("split", x - left)] }) }
     if s.over { return }
     let (ns_w, ws) = s.widths(std.num.max(w - left, 200.0))
-    let x = left + 12.0 + CHECK_W
-    let spare = w - 12.0 - x - ns_w
+    let start = left + 12.0 + CHECK_W
+    let spare = w - 12.0 - start - ns_w
     for one in ws { spare -= one }
     spare = std.num.max(spare, 0.0)
-    for c in 0..ws.len() {
-        if ws[c] <= 0.0 { continue }
+    let x = start
+    for pos in 0..s.order.len() {
+        let c = s.order[pos]
+        let wc = order_width(c, ns_w, ws)
+        if wc <= 0.0 { continue }
         let from = x
-        x += ws[c]
-        // The details panel covers the rest.
+        x += wc
         if x + half >= right { break }
+        if c == NS_COL {
+            grip(s, mut v, s.ns_key(), ui.Rect { x: x - half, y: TOP_H, w: GRIP, h: HEAD_H }, false, { at =>
+                let out: Vec<(str, f32)> = []
+                let (nw, to) = trade_ns(ns_w, ws, s.order.clone(), pos, at - from, spare)
+                out.push((s.ns_key(), nw))
+                for n in 0..to.len() { out.push((s.col_key(n), to[n])) }
+                out
+            })
+            continue
+        }
         grip(s, mut v, s.col_key(c), ui.Rect { x: x - half, y: TOP_H, w: GRIP, h: HEAD_H }, false, { at =>
             let out: Vec<(str, f32)> = []
-            let to = trade(ws, c, at - from, spare)
+            let to = trade_order(ws, s.order.clone(), pos, at - from, spare)
             for n in 0..to.len() { out.push((s.col_key(n), to[n])) }
             out
         })
-        if c == 0 { x += ns_w }
     }
 }
 
@@ -279,10 +295,13 @@ fn chip(s: App, mut v: ui.View<Msg>, key: str, name: str, label: str, strong: bo
 }
 
 /// A line of the sidebar.
-/// A kind in the sidebar. A right click makes it a favorite.
+/// A kind in the sidebar. Right-click opens a menu of actions.
 fn entry(s: App, mut v: ui.View<Msg>, i: u64) {
     nav(s, mut v, s.kinds[i].icon(), plural(s.kinds[i].kind), "", !s.over && i == s.kind, .Kind(i))
-    v.on_right_click(.Star(i))
+    v.on_input_masked(ui.InputMask.pointer()) { move e => match e.kind {
+        .Down { button, .. } => if button is .Right { .Send(.KindMenu(i, e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
+        _ => .Pass
+    } }
 }
 
 fn nav(s: App, mut v: ui.View<Msg>, name: str, label: str, side: str, on: bool, msg: Msg) {
@@ -562,6 +581,12 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
         v.describe_label("Switch cluster, now ${cluster_name}")
         v.scroll("kinds", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 16.0 } }) { mut v =>
             v.col("over", ui.Box {}) { mut v => nav(s, mut v, "chart.pie", "Overview", "", s.over, .Overview) }
+            v.row("fold", ui.Box { h: .Fixed(29.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.text("t", "Sections", text_style(mut v, muted(s), 11.0, ui.FACE_SEMIBOLD))
+                v.spacer("s", .Fill, .Hug)
+                tool(s, mut v, "fold_all", "chevron.up.2", "Collapse all sections", muted(s), .FoldAll(true))
+                tool(s, mut v, "unfold_all", "chevron.down.2", "Expand all sections", muted(s), .FoldAll(false))
+            }
             if s.stars.len() > 0 {
                 v.row("stars", ui.Box { h: .Fixed(29.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", "Favorites", text_style(mut v, muted(s), 11.0, ui.FACE_SEMIBOLD)) }
                 for i in 0..s.kinds.len() { if s.starred(i) { v.col_at("star", i, ui.Box {}) { mut v => entry(s, mut v, i) } } }
@@ -664,7 +689,11 @@ pub fn fit_cols(cols: Vec<Col>, wants: Vec<f32>, w: f32) -> Vec<f32> {
 /// user dragged keep their width, and shrink together when the row is too narrow for them.
 pub fn App.widths(s: App, w: f32) -> (f32, Vec<f32>) {
     let body = std.num.max(w - 24.0 - CHECK_W, 100.0)
-    let ns_w: f32 = if s.kinds.len() > 0 && s.kinds[s.kind].namespaced && s.ns.is_empty() { std.num.min(150.0, body * 0.2) } else { 0.0 }
+    let ns_w: f32 = if s.kinds.len() > 0 && s.kinds[s.kind].namespaced && s.ns.is_empty() {
+        let usual = std.num.min(150.0, body * 0.2)
+        let want = s.sizes.lookup_str(s.ns_key()) ?? usual
+        clamp(want, COL_MIN, std.num.max(body - 80.0, COL_MIN))
+    } else { 0.0 }
     let out = fit_cols(s.cols, s.wants, body - ns_w)
     let kept = false
     let sum: f32 = 0.0
@@ -682,35 +711,121 @@ pub fn App.widths(s: App, w: f32) -> (f32, Vec<f32>) {
 }
 /// The name of a column's width in `App.sizes`.
 pub fn App.col_key(s: App, c: u64) -> str { "${s.kinds[s.kind].star()}/${s.cols[c].name}" }
+/// The name of the namespace column's width in `App.sizes`.
+pub fn App.ns_key(s: App) -> str { "${s.kinds[s.kind].star()}/Namespace" }
 
-const COL_MIN: f32 = 40.0
+/// Width of a display column: the namespace column has its own width, hidden ones are 0.
+pub fn order_width(c: u64, ns_w: f32, ws: Vec<f32>) -> f32 {
+    if c == NS_COL { ns_w } else if c < ws.len() { ws[c] } else { 0.0 }
+}
+
+pub const COL_MIN: f32 = 40.0
+/// Makes the namespace column `want` wide, taking from or giving to the next visible column.
+pub fn trade_ns(ns_w: f32, ws: Vec<f32>, order: Vec<u64>, pos: u64, want: f32, spare: f32) -> (f32, Vec<f32>) {
+    let out = ws.clone()
+    let next = pos
+    for n in pos + 1..order.len() {
+        let x = order[n]
+        if x != NS_COL && x < out.len() && out[x] > 0.0 { next = n; break }
+    }
+    let give = if next == pos { 0.0 } else { std.num.max(out[order[next]] - COL_MIN, 0.0) }
+    let now = clamp(want, COL_MIN, ns_w + spare + give)
+    let over = now - ns_w - spare
+    if over > 0.0 && next != pos { out[order[next]] -= over }
+    (now, out)
+}
+
 /// Makes column `c` `want` wide. It grows into the row's `spare` room first and then into the next
 /// visible column, so nothing leaves the row.
-pub fn trade(ws: Vec<f32>, c: u64, want: f32, spare: f32) -> Vec<f32> {
+pub fn trade_order(ws: Vec<f32>, order: Vec<u64>, pos: u64, want: f32, spare: f32) -> Vec<f32> {
     let out = ws.clone()
-    let next = c
-    for n in c + 1..ws.len() { if ws[n] > 0.0 { next = n; break } }
-    let give = if next == c { 0.0 } else { std.num.max(ws[next] - COL_MIN, 0.0) }
+    if pos >= order.len() { return out }
+    let c = order[pos]
+    if c == NS_COL || c >= out.len() { return out }
+    let next = pos
+    for n in pos + 1..order.len() {
+        let x = order[n]
+        if x != NS_COL && x < out.len() && out[x] > 0.0 { next = n; break }
+    }
+    let give = if next == pos { 0.0 } else { std.num.max(out[order[next]] - COL_MIN, 0.0) }
     out[c] = clamp(want, COL_MIN, ws[c] + spare + give)
     let over = out[c] - ws[c] - spare
-    if over > 0.0 && next != c { out[next] -= over }
+    if over > 0.0 && next != pos { out[order[next]] -= over }
     out
+}
+
+/// The order after dragging column `dragged` to pointer `x`: it swaps past its neighbours when
+/// the pointer crosses their middle.
+pub fn App.drag_order(s: App, dragged: u64, x: f32) -> Vec<u64> {
+    let order = s.order.clone()
+    if order.find_index({ c => c == dragged }) is .None { return order }
+    let wide = std.num.max(s.w - s.left_w(), 200.0)
+    let (ns_w, ws) = s.widths(wide)
+    let base = s.left_w() + 12.0 + CHECK_W
+    let rounds = order.len() * order.len() + 1
+    for _ in 0..rounds {
+        let vis: Vec<(u64, f32)> = []
+        let px = base
+        for oi in 0..order.len() {
+            let c = order[oi]
+            let w = order_width(c, ns_w, ws)
+            if w <= 0.0 { continue }
+            vis.push((oi, px + w / 2.0))
+            px += w
+        }
+        let .Some(vi) = vis.find_index({ b => order[b.0] == dragged }) else { break }
+        if vi + 1 < vis.len() && x > vis[vi + 1].1 {
+            let a = vis[vi].0
+            let b = vis[vi + 1].0
+            let tmp = order[a]; order[a] = order[b]; order[b] = tmp
+            continue
+        }
+        if vi > 0 && x < vis[vi - 1].1 {
+            let a = vis[vi].0
+            let b = vis[vi - 1].0
+            let tmp = order[a]; order[a] = order[b]; order[b] = tmp
+            continue
+        }
+        break
+    }
+    order
+}
+
+fn col_drag(c: u64, ev: ui.DragEvent) -> Option<Msg> {
+    match ev.kind {
+        .Start => .Some(.ColDragStart(c, ev.x)),
+        .Move => .Some(.ColDragMove(c, ev.x)),
+        .End => .Some(.ColDragEnd(c)),
+        .Cancel => .Some(.ColDragCancel),
+    }
 }
 
 fn table(s: App, mut v: ui.View<Msg>, w: f32) {
     let (ns_w, ws) = s.widths(w)
     let hf = font(11.0, ui.FACE_SEMIBOLD)
-    v.row("head", ui.Box { h: .Fixed(HEAD_H), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+    v.row("cols", ui.Box { h: .Fixed(HEAD_H), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         check(s, mut v, s.marks.len() > 0 && s.marks.len() >= s.shown.len(), s.marks.len() > 0, "Mark all rows", .MarkAll)
         let plain = v.style(ui.Style { color: .Some(muted(s)), font: hf, pad: ui.Insets.xy(6.0, 0.0) })
-        for c in 0..s.cols.len() {
+        for pos in 0..s.order.len() {
+            let c = s.order[pos]
+            if c == NS_COL {
+                if ns_w <= 0.0 { continue }
+                v.row_at("col", c, ui.Box { w: .Fixed(ns_w), h: .Fixed(22.0), align: .Center }) { mut v =>
+                    v.text_box("t", cut(mut v, "Namespace", ns_w - 12.0, hf), .Fill, .Hug, plain)
+                    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { col_drag(c, ev) })
+                }
+                continue
+            }
             if ws[c] <= 0.0 { continue }
             let on = s.sort == .Some(c)
-            let st = v.style(ui.Style { color: .Some(if on { ink(s) } else { muted(s) }), hover_bg: .Some(tint(s, 0.05)), bg: .Some(ui.Color.clear()), radius: 5.0, font: hf, pad: ui.Insets.xy(6.0, 0.0) })
+            let held = s.col_drag == .Some(c) && s.col_moved
+            let st = v.style(ui.Style { color: .Some(if on { ink(s) } else { muted(s) }), hover_bg: .Some(tint(s, 0.05)), bg: .Some(if held { tint(s, 0.15) } else { ui.Color.clear() }), radius: 5.0, font: hf, pad: ui.Insets.xy(6.0, 0.0) })
             let mark = if !on { "" } else if s.desc { " ↓" } else { " ↑" }
             let label = cut(mut v, "${s.cols[c].name}$mark", ws[c] - 12.0, hf)
-            v.col_ix(c, ui.Box { w: .Fixed(ws[c]), h: .Fixed(22.0) }) { mut v => v.button_box("b", label, .Fill, .Fill, st, .Sort(c)) }
-            if c == 0 && ns_w > 0.0 { v.text_box("ns", cut(mut v, "Namespace", ns_w - 12.0, hf), .Fixed(ns_w), .Hug, plain) }
+            v.col_at("col", c, ui.Box { w: .Fixed(ws[c]), h: .Fixed(22.0) }) { mut v =>
+                v.button_box("b", label, .Fill, .Fill, st, .Sort(c))
+                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { col_drag(c, ev) })
+            }
         }
     }
     hair(s, mut v, "h2")
@@ -733,6 +848,7 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
     v.list("rows", ui.Box { style: clip, h: .Fill }, at) { mut v =>
         let main = v.style(ui.Style { color: .Some(ink(s)), font: font(12.5, ui.FACE_MEDIUM), pad: ui.Insets.xy(6.0, 0.0) })
         let rest = v.style(ui.Style { color: .Some(soft(s)), font: f, pad: ui.Insets.xy(6.0, 0.0) })
+        let ready_clip = v.style(ui.Style { clip_children: true })
         for i in first..end {
             let r = s.shown[i]
             let on = !s.sel.is_empty() && s.rows[r].uid == s.sel
@@ -741,17 +857,24 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
             let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { tint(s, 0.16) } else { tint(s, 0.04) }), pad: ui.Insets.xy(12.0, 0.0) })
             v.row_ix(i, ui.Box { style: st, h: .Fixed(ROW_H), align: .Center }) { mut v =>
                 check(s, mut v, s.marks.len() > 0 && s.marked(s.rows[r].uid), false, "Mark ${s.rows[r].name}", .Mark(r))
-                for c in 0..s.cols.len() {
+                for pos in 0..s.order.len() {
+                    let c = s.order[pos]
+                    if c == NS_COL {
+                        if ns_w <= 0.0 { continue }
+                        let ns = cut(mut v, s.rows[r].ns, ns_w - 12.0, f)
+                        v.col_at("cell", c, ui.Box { w: .Fixed(ns_w) }) { mut v => v.text("c", ns, rest) }
+                        continue
+                    }
                     if ws[c] <= 0.0 { continue }
                     let raw = cell(s.rows[r], c)
                     if s.cols[c].name == "Age" && s.rows[r].created > 0 { raw = age(s.rows[r].created, s.wall) }
                     let text = cut(mut v, raw, ws[c] - 12.0, if c == 0 { font(12.5, ui.FACE_MEDIUM) } else { f })
                     let tone = if scans { level_tone(s.cols[c].name, raw) } else if s.cols[c].name == "Ready" { ready_tone(raw) } else if c == 0 { Tone.None } else { tone_of(raw) }
                     let cs = if c == 0 { main } else if tone is .None { rest } else { v.style(ui.Style { color: .Some(tone_color(s, tone)), font: f, pad: ui.Insets.xy(6.0, 0.0) }) }
-                    v.col_ix(c, ui.Box { w: .Fixed(ws[c]) }) { mut v => if pods && s.cols[c].name == "Ready" { bricks(s, mut v, raw, s.rows[r], cs) } else { v.text("c", text, cs) } }
-                    if c == 0 && ns_w > 0.0 {
-                        let ns = cut(mut v, s.rows[r].ns, ns_w - 12.0, f)
-                        v.col("ns", ui.Box { w: .Fixed(ns_w) }) { mut v => v.text("c", ns, rest) }
+                    if pods && s.cols[c].name == "Ready" {
+                        v.col_at("cell", c, ui.Box { style: ready_clip, w: .Fixed(ws[c]) }) { mut v => bricks(s, mut v, raw, s.rows[r], cs, ws[c]) }
+                    } else {
+                        v.col_at("cell", c, ui.Box { w: .Fixed(ws[c]) }) { mut v => v.text("c", text, cs) }
                     }
                 }
             }
@@ -764,7 +887,6 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
     v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass } }
 }
 
-const CHECK_W: f32 = 24.0
 /// A tick box. `some` shows a dash, for a list with only part of it ticked.
 fn check(s: App, mut v: ui.View<Msg>, on: bool, some: bool, label: str, msg: Msg) {
     let box = v.style(ui.Style { bg: .Some(if on || some { fill(s) } else { ui.Color.clear() }), border: .Some(if on || some { fill(s) } else { tint(s, 0.28) }), border_w: 1.0, radius: 3.5, hover_bg: .Some(if on || some { accent(s) } else { tint(s, 0.12) }) })
@@ -775,17 +897,30 @@ fn check(s: App, mut v: ui.View<Msg>, on: bool, some: bool, label: str, msg: Msg
     v.describe_label(label)
 }
 
-/// One square per container, `1/2` being one ready and one not.
-fn bricks(s: App, mut v: ui.View<Msg>, ready: str, r: Row, plain: ui.StyleId) {
+/// One square per container, `1/2` being one ready and one not. Squares shrink to stay inside
+/// the column, or fall back to the text when they would be too small.
+fn bricks(s: App, mut v: ui.View<Msg>, ready: str, r: Row, plain: ui.StyleId, avail: f32) {
     let f = ready.split("/")
     let have = std.num.parse_u64(f[0]) ?? 0
     let want = if f.len() == 2 { std.num.parse_u64(f[1]) ?? 0 } else { 0 }
-    if want == 0 || want > 6 { v.text("c", ready, plain); return }
+    if want == 0 || want > 6 {
+        let text = cut(mut v, ready, std.num.max(avail - 12.0, 0.0), font(12.5, ui.FACE_REGULAR))
+        v.text("c", text, plain)
+        return
+    }
     let done = r.cells.find_index({ c => c == "Completed" }) is .Some(_)
-    v.row("b", ui.Box { gap: 3.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+    let gap: f32 = 3.0
+    let inner = std.num.max(avail - 12.0, 0.0)
+    let size = std.num.min(9.0, (inner - gap * (want - 1).to_f32()) / want.to_f32())
+    if size < 3.0 {
+        let text = cut(mut v, ready, std.num.max(avail - 12.0, 0.0), font(12.5, ui.FACE_REGULAR))
+        v.text("c", text, plain)
+        return
+    }
+    v.row("b", ui.Box { gap, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
         for i in 0..want {
             let st = v.style(ui.Style { bg: .Some(if i < have { tone_color(s, .Ok) } else if done { muted(s) } else { tone_color(s, .Busy) }), radius: 2.0 })
-            v.col_ix(i, ui.Box { style: st, w: .Fixed(9.0), h: .Fixed(9.0) }) { mut _v => () }
+            v.col_ix(i, ui.Box { style: st, w: .Fixed(size), h: .Fixed(size) }) { mut _v => () }
         }
     }
 }
@@ -999,15 +1134,23 @@ fn part(s: App, mut v: ui.View<Msg>, p: Part, w: f32) {
     let dim = text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR)
     for n in 0..p.facts.len() {
         let f: view Fact = p.facts[n]
-        let color = if f.act is .Some(_) && !(f.tone is .Bad | .Busy) { accent(s) } else if f.tone is .None { ink(s) } else { tone_color(s, f.tone) }
-        let val = v.style(ui.Style { color: .Some(color), font: kf })
+        let clickable = f.act is .Some(_)
+        let color = if clickable && !(f.tone is .Bad | .Busy) { accent(s) } else if f.tone is .None { ink(s) } else { tone_color(s, f.tone) }
+        let val = v.style(ui.Style { color: .Some(color), font: if clickable { font(12.5, ui.FACE_MEDIUM) } else { kf } })
         let key = cut(mut v, f.key, kw - 6.0, kf)
-        let line = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if f.act is .Some(_) { tint(s, 0.07) } else { ui.Color.clear() }), radius: 5.0 })
+        let line = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if clickable { tint(s, 0.10) } else { ui.Color.clear() }), radius: 5.0 })
         v.row_ix(n, ui.Box { style: line, gap: 12.0 }) { mut v =>
             v.text_box("k", key, .Fixed(kw), .Hug, dim)
-            v.text_box("v", f.value, .Fixed(w - kw - 12.0), .Hug, val)
+            if clickable {
+                v.row("l", ui.Box { w: .Fixed(w - kw - 12.0), gap: 4.0, align: .Center }) { mut v =>
+                    v.text_box("v", f.value, .Fill, .Hug, val)
+                    icon(mut v, "go", "arrow.up.right", 9.5, accent(s))
+                }
+            } else {
+                v.text_box("v", f.value, .Fixed(w - kw - 12.0), .Hug, val)
+            }
         }
-        if f.act is .Some(m) { v.on_click(m.clone()); v.describe_label("${f.key} ${f.value}") }
+        if f.act is .Some(m) { v.on_click(m.clone()); v.cursor(.Pointer); v.describe_label("${f.key} ${f.value}") }
     }
 }
 
@@ -1044,6 +1187,7 @@ fn kin(s: App, mut v: ui.View<Msg>, n: u64, w: f32) {
                 v.text("a", age(row.created, s.wall), text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR))
             }
             v.on_click(.Jump(Ref { kind: k.kind.clone(), ns: row.ns.clone(), name: row.name.clone() }))
+            v.cursor(.Pointer)
             v.describe_label(row.name)
         }
         if k.rows.len() > KIN_SHOWN { v.text("more", "and ${k.rows.len() - KIN_SHOWN} more", text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR)) }
@@ -1134,6 +1278,58 @@ pub fn yaml_key(l: str) -> u64 {
 }
 
 // Overlays -----------------------------------------------------------------------------------------
+
+fn ctx_item(s: App, mut v: ui.View<Msg>, key: str, label: str, hint: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(s, 0.12)), pressed_bg: .Some(tint(s, 0.18)), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0) })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.text("l", label, text_style(mut v, ink(s), 12.5, ui.FACE_REGULAR))
+        if !hint.is_empty() {
+            v.spacer("sp", .Fill, .Hug)
+            v.text("h", hint, text_style(mut v, muted(s), 11.5, ui.FACE_TABULAR_MONO))
+        }
+    }
+    v.on_click(move msg)
+    v.cursor(.Pointer)
+    v.describe_label(label)
+}
+
+fn ctx_sep(s: App, mut v: ui.View<Msg>, key: str) {
+    v.row(key, ui.Box { h: .Fixed(9.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(line(s)) })
+        v.rect("line", ui.Box { style: st, h: .Fixed(1.0) })
+    }
+}
+
+fn ctx_menu(s: App, mut v: ui.View<Msg>) {
+    let .Some(m) = s.menu else { return }
+    if m.kind >= s.kinds.len() { return }
+    let name = plural(s.kinds[m.kind].kind)
+    let starred = s.starred(m.kind)
+    let w: f32 = 230.0
+    let h: f32 = 101.0
+    let x = clamp(m.x, 8.0, std.num.max(s.w - w - 8.0, 8.0))
+    let y = clamp(m.y, 8.0, std.num.max(s.h - h - 8.0, 8.0))
+    let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("ctx", ui.Box { h: .Fill }) { mut v =>
+        v.rect("back", ui.Box { style: back, h: .Fill })
+        v.on_click(.CloseMenu)
+        v.on_right_click(.CloseMenu)
+        v.col("at", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+            let card = v.style(ui.Style {
+                overlay: true, bg: .Some(if s.light { panel(s) } else { raised(s) }), border: .Some(line(s)), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(5.0)
+                shadow_blur: 22.0, shadow_dy: 8.0, shadow_alpha: 0.35, fade_enter: true
+            })
+            v.col("menu", ui.Box { style: card, w: .Fixed(w) }) { mut v =>
+                v.key(.Enter, ui.Mods {}, .MenuEnter)
+                v.key(.Escape, ui.Mods {}, .Back)
+                ctx_item(s, mut v, "open", "Open $name", "↩", .Kind(m.kind))
+                ctx_sep(s, mut v, "sep")
+                ctx_item(s, mut v, "fav", if starred { "Remove from Favorites" } else { "Add to Favorites" }, "", .Star(m.kind))
+                ctx_item(s, mut v, "copy", "Copy Name", "", .CopyKind(m.kind))
+            }
+        }
+    }
+}
 
 fn scrim(s: App, mut v: ui.View<Msg>, key: str, top: f32, body: |mut ui.View<Msg>| -> ()) {
     let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(scrim_back(s)), fade_enter: true, fade_exit: true })

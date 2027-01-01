@@ -4,6 +4,10 @@ namespace bloodlens
 
 pub const ROW_H: f32 = 30.0
 pub const LINE_H: f32 = 18.0
+/// Width of the mark column before the first table column.
+pub const CHECK_W: f32 = 24.0
+/// Column order entry standing for the namespace column, which is not in `App.cols`.
+pub const NS_COL: u64 = 1_000_000_000
 /// The strip of cluster badges, then the sidebar. Wide enough for the three window buttons and a
 /// margin past them, so the sidebar line clears them and the strip's controls share their axis.
 pub const RAIL_W: f32 = 90.0
@@ -73,6 +77,19 @@ pub enum Msg {
     FocusFilter
     /// Opens the actions for one pinned cluster.
     PinMenu(Target)
+    /// Opens the actions for a kind in the sidebar, at this window position.
+    KindMenu(u64, f32, f32)
+    CloseMenu
+    MenuEnter
+    /// Copies the plural name of a kind.
+    CopyKind(u64)
+    /// Folds every sidebar section, or opens them all.
+    FoldAll(bool)
+    /// Moves a table column being dragged to the pointer's position.
+    ColDragStart(u64, f32)
+    ColDragMove(u64, f32)
+    ColDragEnd(u64)
+    ColDragCancel
     Sort(u64)
     /// Down is positive. Blood has already applied the Mac's own scroll direction setting.
     Wheel(f32)
@@ -168,6 +185,10 @@ pub struct Kin { id: u64, title: str, kind: str, owner: str = "", cols: Vec<Col>
 
 pub struct Hit { label: str, hint: str, act: Msg }
 
+/// The open right-click menu for one kind in the sidebar.
+@derive(Copy)
+pub struct Ctx { kind: u64 = 0, x: f32 = 0.0, y: f32 = 0.0 }
+
 /// Scrollable lines of plain text: a document or a log.
 pub struct Text {
     lines: Vec<str> = []
@@ -230,6 +251,17 @@ pub struct App {
     /// What the user dragged to another size, in points: `side`, `panel`, `dock`, and `pods./Name`
     /// for a column.
     sizes: Map<str, f32> = Map.new()
+    /// Column names in the order the user arranged them, one list per kind.
+    orders: Map<str, Vec<str>> = Map.new()
+    /// The table's columns in display order: indexes into `cols`, or `NS_COL`.
+    order: Vec<u64> = []
+    /// The column being dragged, where the pointer started, whether it moved, and the order before.
+    col_drag: Option<u64> = .None
+    col_start_x: f32 = 0.0
+    col_moved: bool = false
+    col_before: Vec<u64> = []
+    /// The sidebar kind whose right-click menu is open.
+    menu: Option<Ctx> = .None
     /// True for the light palette; false keeps the dark one.
     light: bool = false
     /// The edge under the pointer, and the one being dragged.
@@ -456,6 +488,8 @@ pub fn App.restore(mut s: App, move kept: Settings) {
     s.stars = kept.stars.clone()
     s.aliases = kept.aliases.clone()
     for z in kept.sizes { let _ = s.sizes.insert(z.0.clone(), z.1) }
+    s.orders = Map.new()
+    for (k, names) in kept.orders { s.orders.insert(k.clone(), names.clone()) }
     for f in kept.files { s.sources.push(Source { path: f.clone() }) }
     for i in 0..s.sources.len() { s.read_source(i) }
 }
@@ -472,6 +506,8 @@ pub fn App.adopt(mut s: App, move kept: Settings) {
     s.light = kept.light
     s.sizes = Map.new()
     for z in kept.sizes { let _ = s.sizes.insert(z.0.clone(), z.1) }
+    s.orders = Map.new()
+    for (k, names) in kept.orders { s.orders.insert(k.clone(), names.clone()) }
     s.update(.Sized(s.w, s.h))
 }
 
@@ -479,6 +515,7 @@ pub fn App.settings(s: App) -> Settings {
     let out = Settings { pins: s.pins.clone(), stars: s.stars.clone(), aliases: s.aliases.clone(), light: s.light }
     for f in s.sources { if !f.path.is_empty() { out.files.push(f.path.clone()) } }
     for (k, w) in s.sizes.entries() { out.sizes.push((k.clone(), w)) }
+    for (k, names) in s.orders.entries() { out.orders.push((k.clone(), names.clone())) }
     out
 }
 pub fn App.list_h(s: App) -> f32 { std.num.max(s.h - s.dock_h() - TOP_H - HEAD_H - FOOT_H, 0.0) }
@@ -524,6 +561,7 @@ priv fn App.load(mut s: App) {
     s.close_drawer()
     s.use_at = .None
     s.rows.clear(); s.by_uid.clear(); s.shown.clear(); s.cols.clear(); s.wants.clear()
+    s.order.clear(); s.col_drag = .None; s.col_moved = false; s.col_start_x = 0.0; s.col_before.clear()
     s.loading = true
     s.left = 0
     s.error = ""
@@ -623,6 +661,67 @@ priv fn App.add_use_cols(mut s: App) {
     if s.sort is .Some(c) { if c >= at { s.sort = .Some(c + 2) } }
 }
 
+/// Name of a display column index, or `Namespace` for `NS_COL`.
+pub fn App.col_name(s: App, c: u64) -> str {
+    if c == NS_COL { "Namespace".clone() } else if c < s.cols.len() { s.cols[c].name.clone() } else { "".clone() }
+}
+
+/// Print for a list of order entries with `val` inserted at `at`.
+fn with_insert(v: Vec<u64>, at: u64, val: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..v.len() {
+        if i == at { out.push(val) }
+        out.push(v[i])
+    }
+    if at >= v.len() { out.push(val) }
+    out
+}
+
+/// Rebuilds the display order from the saved names of this kind, then the server's own order.
+priv fn App.reset_order(mut s: App) {
+    s.order.clear()
+    if s.cols.len() == 0 || s.kinds.len() == 0 { return }
+    let saved = s.orders.lookup_str(s.kinds[s.kind].star())
+    let used: Vec<u64> = []
+    if saved is .Some(names) {
+        for n in names {
+            if n == "Namespace" {
+                if s.kinds[s.kind].namespaced && used.find_index({ c => c == NS_COL }) is .None {
+                    s.order.push(NS_COL); used.push(NS_COL)
+                }
+                continue
+            }
+            if s.cols.find_index({ c => c.name == n }) is .Some(c) {
+                if used.find_index({ x => x == c }) is .None { s.order.push(c); used.push(c) }
+            }
+        }
+    }
+    for c in 0..s.cols.len() {
+        if used.find_index({ x => x == c }) is .Some(_) { continue }
+        let name = s.cols[c].name
+        if name == "CPU" || name == "Memory" {
+            if s.order.find_index({ e => e != NS_COL && s.cols[e].name == "Age" }) is .Some(a) {
+                s.order = with_insert(s.order, a, c)
+                continue
+            }
+        }
+        s.order.push(c)
+    }
+    if s.kinds[s.kind].namespaced && s.order.find_index({ e => e == NS_COL }) is .None {
+        let at = if s.order.find_index({ e => e != NS_COL && s.cols[e].name == "Name" }) is .Some(i) { i + 1 } else { 0 }
+        s.order = with_insert(s.order, at, NS_COL)
+    }
+}
+
+/// Remembers the current column order for this kind.
+priv fn App.remember_order(mut s: App) {
+    if s.kinds.len() == 0 || s.order.len() == 0 { return }
+    let names: Vec<str> = []
+    for c in s.order { names.push(s.col_name(c)) }
+    s.orders.insert(s.kinds[s.kind].star(), move names)
+    s.save = true
+}
+
 priv fn App.add_use_cells(s: App, mut r: Row) {
     let .Some(at) = s.use_at else { return }
     let (cpu, mem) = s.use_cells(r)
@@ -640,6 +739,7 @@ priv fn App.measured(mut s: App) {
     if s.is_measured() && s.cols.len() > 0 {
         if s.use_at is .None {
             s.add_use_cols()
+            s.reset_order()
             for i in 0..s.rows.len() { let r = s.rows[i].clone(); s.add_use_cells(mut r); s.rows[i] = move r }
             s.measure()
         } else if s.use_at is .Some(at) {
@@ -736,6 +836,7 @@ priv fn App.list_forwards(mut s: App) {
     }
     s.loading = false
     s.measure()
+    s.reset_order()
     s.arrange()
 }
 
@@ -992,6 +1093,7 @@ pub fn App.apply(mut s: App, move ev: Ev) {
                 }
                 if first {
                     s.cols = page.cols.clone(); s.add_use_cols()
+                    s.reset_order()
                     if s.kinds[s.kind].group == TRIVY { s.worst_first() }
                     s.fresh.clear(); s.relisting = s.rows.len() > 0
                 }
@@ -1269,7 +1371,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
         .PickMove(d) => { s.pick = step(s.pick, d, s.clusters().len()); s.pick_moved = true }
         .Pick(i) => { s.pick = i; s.update(.Connect) }
         .Connect => { let all = s.clusters(); if s.pick < all.len() { let t = s.target(all[s.pick]); s.update(.Go(move t)) } }
-        .Home => { s.pal = .Closed; s.focus = .Clear; if s.phase is .Connected { s.home = !s.home; s.pick_target(s.at.clone()) } }
+        .Home => { s.pal = .Closed; s.menu = .None; s.focus = .Clear; if s.phase is .Connected { s.home = !s.home; s.pick_target(s.at.clone()) } }
         .FindCluster(q) => { s.find_cluster = move q; s.pick = 0; s.pick_moved = true }
         .Only(f) => { s.only = f; s.pick = 0; s.pick_moved = true }
         .AddFiles => s.ask_files = true
@@ -1310,13 +1412,44 @@ pub fn App.update(mut s: App, move msg: Msg) {
         .Overview => { s.pal = .Closed; s.focus = .Clear; s.filter = ""; s.over = true; s.load() }
 
         .Kind(i) => if i < s.kinds.len() {
-            s.pal = .Closed; s.focus = .Clear; s.over = false; s.kind = i; s.filter = ""
+            s.pal = .Closed; s.menu = .None; s.focus = .Clear; s.over = false; s.kind = i; s.filter = ""
             for n in 0..SECTIONS.len() { if SECTIONS[n] == s.kinds[i].section { s.folded[n] = false } }
             s.load()
         }
+        .KindMenu(i, x, y) => if i < s.kinds.len() {
+            s.menu = .Some(Ctx { kind: i, x, y })
+        }
+        .CloseMenu => s.menu = .None
+        .MenuEnter => if s.menu is .Some(m) { s.update(.Kind(m.kind)) }
+        .CopyKind(i) => if i < s.kinds.len() {
+            s.menu = .None
+            s.clip = plural(s.kinds[i].kind)
+            s.say("Copied ${s.clip}", false)
+        }
+        .FoldAll(on) => { for n in 0..SECTIONS.len() { s.folded[n] = on } }
+        .ColDragStart(c, x) => {
+            s.col_drag = .Some(c); s.col_start_x = x; s.col_moved = false; s.col_before = s.order.clone()
+        }
+        .ColDragMove(c, x) => if s.col_drag is .Some(d) && d == c {
+            if !s.col_moved && std.f32.abs(x - s.col_start_x) >= 5.0 { s.col_moved = true }
+            if s.col_moved {
+                let next = s.drag_order(c, x)
+                if next != s.order { s.order = move next }
+            }
+        }
+        .ColDragEnd(c) => if s.col_drag is .Some(d) && d == c {
+            let moved = s.col_moved
+            s.col_drag = .None; s.col_moved = false; s.col_start_x = 0.0; s.col_before.clear()
+            if moved { s.remember_order() }
+            else if c != NS_COL && c < s.cols.len() { s.update(.Sort(c)) }
+        }
+        .ColDragCancel => {
+            if s.col_moved { s.order = s.col_before.clone() }
+            s.col_drag = .None; s.col_moved = false; s.col_start_x = 0.0; s.col_before.clear()
+        }
         .Star(i) => if i < s.kinds.len() {
             let k = s.kinds[i].star()
-            s.pal = .Closed; s.focus = .Clear
+            s.pal = .Closed; s.menu = .None; s.focus = .Clear
             if s.starred(i) { s.stars.retain({ x => x != k }); s.say("Removed from favorites", false) } else { s.stars.push(k); s.say("Added to favorites", false) }
             s.save = true
         }
@@ -1381,6 +1514,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
         }
         .Back => {
             if !(s.ask is .None) { s.ask = .None; s.want_chart = "" }
+            else if s.menu is .Some(_) { s.menu = .None }
             else if !(s.pal is .Closed) { s.pal = .Closed; s.focus = .Clear }
             else if s.open { s.close_drawer() }
             else if s.marks.len() > 0 && !s.at_home() { s.marks.clear() }
@@ -1442,7 +1576,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
 
         .OpenPal(p) => {
             if s.at_home() { return }
-            s.pal = p; s.query = ""; s.ask = .None; s.focus = .Palette
+            s.pal = p; s.menu = .None; s.query = ""; s.ask = .None; s.focus = .Palette
             s.find()
         }
         .Query(q) => { s.query = move q; s.find() }
@@ -1624,6 +1758,9 @@ priv fn App.leave(mut s: App) {
     s.use_at = .None
     s.goal = .None
     s.pal = .Closed
+    s.menu = .None
+    s.col_drag = .None; s.col_moved = false; s.col_start_x = 0.0; s.col_before.clear()
+    s.order.clear()
     s.ask = .None
     s.after = .None
     s.focus = .Clear

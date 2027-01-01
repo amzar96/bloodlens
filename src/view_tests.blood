@@ -157,10 +157,12 @@ test "a mouse can drag every edge, and a double click gives the usual size back"
 }
 
 test "a wider column takes free room first, then from the next visible column" {
-    assert trade([100.0, 0.0, 80.0, 60.0], 0, 130.0, 10.0) == [130.0, 0.0, 60.0, 60.0]
-    assert trade([100.0, 80.0], 0, 500.0, 0.0) == [140.0, 40.0]
-    assert trade([100.0, 80.0], 1, 500.0, 9.0) == [100.0, 89.0]
-    assert trade([100.0, 80.0], 0, 5.0, 0.0) == [40.0, 80.0]
+    assert trade_order([100.0, 0.0, 80.0, 60.0], [0u64, 1u64, 2u64, 3u64], 0, 130.0, 10.0) == [130.0, 0.0, 60.0, 60.0]
+    assert trade_order([100.0, 80.0], [0u64, 1u64], 0, 500.0, 0.0) == [140.0, 40.0]
+    assert trade_order([100.0, 80.0], [0u64, 1u64], 1, 500.0, 9.0) == [100.0, 89.0]
+    assert trade_order([100.0, 80.0], [0u64, 1u64], 0, 5.0, 0.0) == [40.0, 80.0]
+    // The next visible column in the display order gives way, skipping hidden ones.
+    assert trade_order([100.0, 0.0, 80.0], [0u64, 2u64, 1u64], 0, 130.0, 0.0) == [130.0, 0.0, 50.0]
 }
 
 test "the status bar keeps its place at the bottom, whatever opens above it" {
@@ -285,4 +287,147 @@ test "focus finds the filter, the editor and the terminal where they are drawn" 
         assert w.slab.shown.find(pane_id(ui.key("root"), s.docks[n])) is .Some(_)
         assert w.slab.shown.find(filter_id(ui.key("root"))) is .Some(_)
     }
+}
+
+test "right-clicking a kind opens the action menu at the pointer" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    let nav = main_id(ui.key("root")).child("side").child("kinds").child("kind").index(0).child("nav")
+    let (x, y) = middle(w, nav)
+    assert x > 0.0 && y > 0.0
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 1u32 << ui.engine.BUTTON_SHIFT, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 1u64 }
+    assert ui.engine.dispatch_host_event_with(ev, mut w, mut s, draw, on_msg)
+    assert !s.starred(0)
+    if s.menu is .Some(c) { assert c.kind == 0 && std.f32.abs(c.x - x) < 1.0 && std.f32.abs(c.y - y) < 1.0 } else { assert false }
+}
+
+test "the sidebar kind menu runs the chosen action on click" {
+    let s = ready()
+    s.update(.KindMenu(0, 60.0, 180.0))
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    click(mut w, mut s, ui.key("root").child("ctx").child("at").child("menu").child("fav"))
+    assert s.starred(0) && s.menu is .None
+}
+
+test "the sidebar buttons collapse and expand every section" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let fold = main_id(ui.key("root")).child("side").child("kinds").child("fold")
+    let kind0 = main_id(ui.key("root")).child("side").child("kinds").child("kind").index(0)
+    click(mut w, mut s, fold.child("fold_all"))
+    for n in 0..SECTIONS.len() { assert s.folded[n] }
+    show(mut w, mut s)
+    assert w.slab.shown.find(kind0) is .None
+    click(mut w, mut s, fold.child("unfold_all"))
+    for n in 0..SECTIONS.len() { assert !s.folded[n] }
+    show(mut w, mut s)
+    assert w.slab.shown.find(kind0) is .Some(_)
+}
+
+test "a sidebar kind menu opens the kind on Enter" {
+    let s = ready()
+    s.update(.Kind(1))
+    assert s.kind == 1
+    s.update(.KindMenu(0, 60.0, 180.0))
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    w.input_with(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw, on_msg)
+    assert s.kind == 0 && s.menu is .None
+}
+
+test "the sidebar edge stops above the footer bar" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    let side = ui.key("root").child("e side").child("r").child("grip").child("line")
+    let .Some(i) = w.slab.shown.find(side) else { assert false; return }
+    let r = w.slab.shown.presented[i]
+    assert r.y == 0.0 && r.y + r.h <= 800.0 - BAR_H + 0.1
+}
+
+test "a column edge shows a resize cursor before dragging" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    let key = s.col_key(0)
+    let grip = ui.key("root").child("e $key").child("r").child("grip")
+    let (x, y) = middle(w, grip)
+    assert x > 0.0 && y > 0.0
+    w.input_with(mut s, ui.Input.Move { x, y }, draw, on_msg)
+    show(mut w, mut s)
+    assert s.edge == key && w.cursor() == ui.PointerCursor.ResizeEW
+}
+
+test "a clickable fact shows a pointer cursor and an arrow" {
+    let s = ready()
+    s.update(.Row(0))
+    s.details = parse_details(r#"{"metadata":{"name":"w","namespace":"shop","ownerReferences":[{"kind":"ReplicaSet","name":"w-1","uid":"u"}]}}"#, s.current_kind(), false)
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    for i in 1..60 { show(mut w, mut s); w.input_with(mut s, ui.Input.Tick { now_ns: i * 16_000_000 }, draw, on_msg) }
+    show(mut w, mut s)
+    let over = main_id(ui.key("root")).child("right").child("over").child("drawer").child("d").child("over")
+    let row = over.child("part").index(0).index(0)
+    let .Some(i) = w.slab.shown.find(row) else { assert false; return }
+    let r = w.slab.shown.presented[i]
+    w.input_with(mut s, ui.Input.Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, draw, on_msg)
+    show(mut w, mut s)
+    assert w.cursor() == ui.PointerCursor.Pointer
+    assert w.slab.shown.find(row.child("l").child("go")) is .Some(_)
+}
+
+test "ready bricks shrink to stay inside a narrow column" {
+    let s = ready()
+    let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Ready", wide: false }, Col { name: "Status", wide: false }]
+    let rows: Vec<Row> = [Row { uid: "r1", ns: "shop", name: "web-1", created: 1, cells: ["web-1", "4/4", "Running"] }]
+    s.apply(.Page { id: s.table, page: Page { cols, rows }, first: true, last: true })
+    s.sizes.insert("pods./Name", 200.0)
+    s.sizes.insert("pods./Ready", 44.0)
+    s.sizes.insert("pods./Status", 120.0)
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    let cell = page_id(ui.key("root")).child("rows").index(0).child("cell").index(1)
+    let .Some(ci) = w.slab.shown.find(cell) else { assert false; return }
+    let .Some(bi) = w.slab.shown.find(cell.child("b")) else { assert false; return }
+    let (cr, br) = (w.slab.shown.presented[ci], w.slab.shown.presented[bi])
+    assert br.x + br.w <= cr.x + cr.w + 0.1
+}
+
+test "the namespace header lines up with the other headers" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    let cols = page_id(ui.key("root")).child("cols")
+    let .Some(hi) = w.slab.shown.find(cols.child("col").index(NS_COL).child("t")) else { assert false; return }
+    let .Some(ni) = w.slab.shown.find(cols.child("col").index(0).child("b")) else { assert false; return }
+    let (hr, nr) = (w.slab.shown.presented[hi], w.slab.shown.presented[ni])
+    assert std.f32.abs((hr.y + hr.h / 2.0) - (nr.y + nr.h / 2.0)) < 0.6
+}
+
+test "the namespace column can be resized and keeps its width" {
+    let s = ready()
+    let (before, _) = s.widths(1280.0 - s.left_w())
+    assert before > 0.0 && s.sizes.lookup_str(s.ns_key()) is .None
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    pull(mut w, mut s, s.ns_key(), 40.0, 0.0)
+    let (after, _) = s.widths(1280.0 - s.left_w())
+    assert std.f32.abs(after - before - 40.0) < 0.1
+    let sizes = s.settings().sizes
+    assert sizes.find_index({ z => z.0 == s.ns_key() }) is .Some(_)
+}
+
+test "a column header sorts on click and moves on drag" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let cols = page_id(ui.key("root")).child("cols")
+    click(mut w, mut s, cols.child("col").index(1).child("b"))
+    assert s.sort == .Some(1)
+    show(mut w, mut s)
+    let (x, y) = middle(w, cols.child("col").index(0))
+    assert x > 0.0 && y > 0.0
+    w.input_with(mut s, ui.Input.Move { x, y }, draw, on_msg)
+    w.input_with(mut s, ui.Input.Down { x, y }, draw, on_msg)
+    w.input_with(mut s, ui.Input.Move { x: 1150.0, y }, draw, on_msg)
+    w.input_with(mut s, ui.Input.Up { x: 1150.0, y }, draw, on_msg)
+    assert s.order[s.order.len() - 1] == 0 && s.settings().orders.len() == 1
 }

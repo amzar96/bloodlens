@@ -141,9 +141,10 @@ If the connection fails, the app stays on this page and shows the cause.
 
 | Area | Features |
 |---|---|
-| Lists | Every kind the cluster has, custom resources too. Live updates, filter, sort, tick several rows and act on them at once |
+| Lists | Every kind the cluster has, custom resources too. Live updates, filter, sort, drag columns into the order you like, tick several rows and act on them at once |
 | Overview | CPU, memory, network, node count and status, health of all workloads, recent warnings. Click Warnings to fold them away |
-| Details | Charts, containers, probes, conditions, events, certificates, and links to every related object |
+| Sidebar | Sections fold. Collapse all and expand all sit above the section list |
+| Details | Charts, containers, probes, conditions, events, certificates, and clickable links to every related object. Links stand out and open on click |
 | Logs | All pods of a workload in one view, by time. Pick a container, find, show times, see the run before a crash, save to a file |
 | Terminals | Tabs for your own shell on this cluster, a pod, a debug container or a node |
 | Changes | Create from a template, edit YAML with colors and undo, see what you changed and revert it, delete, scale, restart, roll back |
@@ -154,9 +155,9 @@ If the connection fails, the app stays on this page and shows the cause.
 | Add-ons | KEDA and Karpenter under Autoscaling. External Secrets with sync |
 | Security | What the Trivy Operator found: vulnerabilities, risky settings and secrets in images, the worst first. Save every finding as CSV |
 | Windows | Two tabs side by side, and more windows. Each window has its own lock on changes |
-| Favorites | Right-click a kind in the sidebar to keep it at the top |
+| Favorites | Right-click a kind in the sidebar for its menu: open it, add it to or remove it from favorites, or copy its name. Favorite kinds stay at the top |
 | Details panel | It lies over the page. It closes when you open a log, a terminal or an editor |
-| Sizes | Drag the edge of the sidebar, the details panel, the tabs below or a column. Double-click an edge for its usual size. The app remembers them |
+| Sizes | Drag the edge of the sidebar, the details panel, the tabs below or a column. Drag a column header to move it. Double-click an edge for its usual size. The app remembers them |
 | Appearance | Light and dark themes. Switch from the sun or moon button at the bottom of the left strip, or with ⌘K. The app remembers the choice |
 | Cluster names | Right-click a pinned cluster, the cluster in the sidebar or a cluster in the list to rename it here or pin/unpin it. The kubeconfig is not changed |
 
@@ -174,6 +175,7 @@ If the connection fails, the app stays on this page and shows the cause.
 | ⌘L | On the clusters page: find clusters in the cloud |
 | ⌘N, ⌘O | In a cluster: switch namespace, switch cluster |
 | Right-click a row | Everything you can do to it |
+| Right-click a kind in the sidebar | Open it, change whether it is a favorite, or copy its name |
 | /, ⌘F | Filter. Every word must match |
 | Space, Shift with ↑ ↓, ⌘A | Mark rows, to act on several at once |
 | ⌘T, ⌘J, ⌘W | New terminal, fold the tabs below, close a tab (or the window when no tab is open) |
