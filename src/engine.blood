@@ -343,6 +343,11 @@ priv fn wait_ns(st: Core, now: u64) -> u64 {
 /// own lock on changes.
 const AGAIN: str = r#"nohup "$(ps -o comm= -p $PPID)" "$@" > /dev/null 2>&1 < /dev/null &"#
 
+/// What went wrong, or how to get the tool when this Mac doesn't have it.
+pub fn install_hint(name: str, text: str) -> str {
+    if text.starts_with("env: $name: No such file") { "$name isn't installed. Get it with: brew install $name" } else { text.clone() }
+}
+
 /// `env` finds the program on the PATH given to the child, not on the app's own.
 priv fn tool_cmd(env: Vec<str>, name: str, args: [str]) -> std.sys.Command {
     let cmd = std.sys.command("/usr/bin/env")
@@ -377,13 +382,13 @@ priv fn run_job(move a: JobArg) needs { std.sys.Process, std.os.Libc } {
         child.close_stdin()
         let res = child.close()?
         let ok = res.status is .Code { code: 0 }
-        (ok, if ok { res.stdout.clone() } else if res.timed_out { "$name took too long" } else { res.stderr.trim().clone() })
+        (ok, if ok { res.stdout.clone() } else if res.timed_out { "$name took too long" } else { install_hint(name, res.stderr.trim()) })
     } catch { std.sys.IoError { kind, .. } => (false, "couldn't run $name: ${kind.message()}") }
     if !(shape is .Text) {
         if ok {
             try { out.send(.Page { id, page: parse_helm(shape, text)?, first: true, last: true }) }
                 catch { std.json.Bad { .. } => out.send(.Failed { id, message: "helm printed a list this app can't read", retry: false }) }
-        } else { out.send(.Failed { id, message: if text.contains("no repositories") { "You have no chart repositories yet. Press ⌘K and choose Add a chart repository." } else if text.contains("env: helm") { "Helm isn't installed. Get it with: brew install helm" } else { move text }, retry: false }) }
+        } else { out.send(.Failed { id, message: if text.contains("no repositories") { "You have no chart repositories yet. Press ⌘K and choose Add a chart repository." } else { move text }, retry: false }) }
     }
     else if id != 0 { out.send(.Ran { id, ok, out: move text }) }
     else if !ok { out.send(.ContextsFailed { file, why: move text }) }

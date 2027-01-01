@@ -15,3 +15,8 @@ test "kubectl's log prefix is left out of a message" {
     assert last_line("a\nE0101 03:12:55.7 72054 proxy_server.go:147] Error while proxying: refused\n") == "Error while proxying: refused"
     assert last_line("plain") == "plain"
 }
+
+test "a missing tool says how to get it, and other errors stay as they are" {
+    assert install_hint("kubectl", "env: kubectl: No such file or directory") == "kubectl isn't installed. Get it with: brew install kubectl"
+    assert install_hint("helm", "Error: release not found") == "Error: release not found"
+}
