@@ -7,6 +7,10 @@
 Bloodlens does the daily work of Lens and Freelens.
 Blood is pre-alpha, and its maker says not to use it in production. Use test clusters first.
 
+<p align="center"><b><a href="https://github.com/laksamanakeris/bloodlens/releases/latest">Download for macOS</a></b> (Apple silicon, macOS 15 or later)</p>
+
+![The overview of a cluster: CPU, memory, the health of all workloads, and recent warnings](docs/overview.png)
+
 ## Why try Bloodlens
 
 - **It starts fast.** The first frame shows in 0.21 to 0.33 seconds on an Apple M4 Pro. The first start after a build took 0.72 seconds.
@@ -57,15 +61,47 @@ Sources: [Freelens 2.2.0](https://github.com/freelensapp/freelens/releases/tag/v
 [Lens activation](https://docs.lenshq.io/k8slens/getting-started/activate-lens-desktop/),
 [Lens systems](https://docs.lenshq.io/k8slens/getting-started/install-lens/).
 
+## Screenshots
+
+All pictures show a test cluster.
+
+**Security reports.** The worst image is first. The panel shows each vulnerability.
+
+![A list of vulnerability reports, with the findings of one image in the side panel](docs/security.png)
+
+**Logs.** All pods of one workload are in one view.
+
+![A deployment, with the logs of its two pods in one tab](docs/logs.png)
+
+**Split tabs.** A YAML editor is next to a terminal. The orange bar shows that changes are unlocked.
+
+![A YAML editor on the left, and a terminal on the right](docs/split.png)
+
+**Pod details.** Each related object is a link.
+
+![A pod with its charts, its security reports and its related objects](docs/pods.png)
+
 ## Install
 
-You need these tools:
+You need these:
 
-- Blood 0.0.26
-- `kubectl`
-- `helm` 3 or 4, for the Helm pages only
+- A Mac with Apple silicon and macOS 15 or later
+- `kubectl`: run `brew install kubectl`
+- `helm` 3 or 4, for the Helm pages only: run `brew install helm`
 
-Build the app and open it:
+Then do these steps:
+
+1. Download `Bloodlens-macos-arm64.zip` from the [latest release](https://github.com/laksamanakeris/bloodlens/releases/latest).
+2. Open the zip, and move `Bloodlens` to the `Applications` folder.
+3. Open `Bloodlens`. macOS blocks it, because the app has no Apple Developer signature yet.
+4. Open **System Settings**, then **Privacy & Security**. Click **Open Anyway** next to the message about Bloodlens.
+
+macOS asks for this one time for each version.
+Each release shows the SHA-256 of its zip. To compare it, run `shasum -a 256 Bloodlens-macos-arm64.zip`.
+
+## Build it yourself
+
+You need Blood 0.0.26. macOS does not block an app that you build.
 
 ```sh
 git clone https://github.com/laksamanakeris/bloodlens && cd bloodlens
@@ -160,7 +196,8 @@ If the connection fails, the app stays on this page and shows the cause.
 - We did not test Argo Rollouts and Karpenter.
 - We tested **Find in cloud** with the real `aws` tool and a fake server. We did not test the real `az` and `gcloud`.
 - The **Values** tab shows Helm values as Helm keeps them. Do not put passwords in Helm values.
-- The app runs on macOS only. Its signature is valid only on the Mac that built it.
+- The app runs on macOS 15 or later, on Apple silicon only. We tested it on one Mac.
+- The app has no Apple Developer signature. macOS blocks a downloaded copy until you allow it.
 
 ## How it works
 
