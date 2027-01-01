@@ -33,7 +33,7 @@ brew install --cask laksamanakeris/tap/bloodlens
 ```
 
 This also installs `kubectl` if it is not there. For a new version, run `brew upgrade --cask bloodlens`.
-At the first start, macOS blocks the app. Do step 4 below.
+At the first start, macOS blocks the app. Read [Open Bloodlens for the first time](docs/first-start.md).
 
 ### Zip file
 
@@ -42,7 +42,8 @@ At the first start, macOS blocks the app. Do step 4 below.
 3. Open `Bloodlens`. macOS blocks it, because the app has no Apple Developer signature.
 4. Open **System Settings**, then **Privacy & Security**. Click **Open Anyway** next to the message about Bloodlens.
 
-macOS asks for this one time for each version.
+For all the steps, read [Open Bloodlens for the first time](docs/first-start.md).
+macOS may ask for this again after an update.
 Each release shows the SHA-256 of its zip. To compare it, run `shasum -a 256 Bloodlens-macos-arm64.zip`.
 
 ## Comparison
