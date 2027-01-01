@@ -11,6 +11,8 @@ pub const TEXT_PT: f32 = 11.5
 pub const TOP_H: f32 = 52.0
 pub const HEAD_H: f32 = 28.0
 pub const FOOT_H: f32 = 26.0
+/// Height of the status bar. The line under the top bar takes the last point of `FOOT_H`.
+pub const BAR_H: f32 = FOOT_H - 1.0
 pub const TABS_H: f32 = 44.0
 /// How long a changed row stays marked.
 pub const FLASH_NS: u64 = 900_000_000
@@ -448,7 +450,7 @@ pub fn App.settings(s: App) -> Settings {
     out
 }
 pub fn App.list_h(s: App) -> f32 { std.num.max(s.h - s.dock_h() - TOP_H - HEAD_H - FOOT_H, 0.0) }
-pub fn App.text_h(s: App) -> f32 { std.num.max(s.h - TOP_H - TABS_H, 0.0) }
+pub fn App.text_h(s: App) -> f32 { std.num.max(s.h - TOP_H - TABS_H - BAR_H, 0.0) }
 pub fn App.size(s: App, key: str, usual: f32) -> f32 { s.sizes.lookup_str(key) ?? usual }
 /// Width of the sidebar. The table and the details panel always keep room to be read.
 pub fn App.side_w(s: App) -> f32 { clamp(s.size("side", SIDE_W), 150.0, std.num.min(s.w - RAIL_W - 600.0, 480.0)) }

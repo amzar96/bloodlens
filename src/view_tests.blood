@@ -38,7 +38,7 @@ test "a mouse can pin, open and leave a cluster" {
     assert s.phase is .Connecting && s.at == at("b")
     s.apply(.Connected { at: at("b"), ms: 1 })
     assert !s.at_home()
-    click(mut w, mut s, ui.key("root").child("main").child("side").child("up").child("back"))
+    click(mut w, mut s, main_id(ui.key("root")).child("side").child("up").child("back"))
     assert s.at_home() && s.phase is .Connected
 }
 
@@ -61,7 +61,7 @@ test "every hint of the details panel stays inside the window" {
     // Let the panel finish sliding in.
     for i in 1..60 { show(mut w, mut s); w.input_with(mut s, ui.Input.Tick { now_ns: i * 16_000_000 }, draw, on_msg) }
     show(mut w, mut s)
-    let bar = ui.key("root").child("main").child("right").child("over").child("drawer").child("d").child("t").child("tools")
+    let bar = main_id(ui.key("root")).child("right").child("over").child("drawer").child("d").child("t").child("tools")
     for tool in [bar.child("lo"), bar.index(0).child("b"), bar.index(3).child("b"), bar.child("mo"), bar.child("x")] {
         let .Some(i) = w.slab.shown.find(tool.child("tip").child("b")) else { assert false; return }
         let r = w.slab.shown.presented[i]
@@ -163,24 +163,37 @@ test "a wider column takes free room first, then from the next visible column" {
     assert trade([100.0, 80.0], 0, 5.0, 0.0) == [40.0, 80.0]
 }
 
-test "the status bar follows a dragged edge at once" {
+test "the status bar keeps its place at the bottom, whatever opens above it" {
     let s = ready()
+    s.unlocked = true
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
-    show(mut w, mut s)
-    s.update(.Resize([("side", 300.0)]))
-    show(mut w, mut s)
-    let foot = page_id(ui.key("root")).child("foot")
-    let .Some(i) = w.slab.shown.find(foot) else { assert false; return }
-    assert w.slab.shown.presented[i].x == s.left_w()
+    for step in 0..7 {
+        if step == 1 { s.update(.Resize([("side", 300.0)])) }
+        if step == 2 { s.update(.Row(0)) }
+        if step == 3 { let _ = s.open_editor("Edit db", .Replace) }
+        if step == 4 { s.update(.Dock(.Grow)) }
+        if step == 5 { s.update(.Dock(.Fold)) }
+        if step == 6 { s.update(.Row(1)) }
+        show(mut w, mut s)
+        let .Some(i) = w.slab.shown.find(ui.key("root").child("whole").child("foot")) else { assert false; return }
+        let bar = w.slab.shown.presented[i]
+        assert bar.x == 0.0 && bar.w == 1280.0 && bar.y == 800.0 - BAR_H && bar.h == BAR_H
+        if step == 3 {
+            // The tabs end where the bar starts.
+            let .Some(d) = w.slab.shown.find(page_id(ui.key("root")).child("dock")) else { assert false; return }
+            let dock = w.slab.shown.presented[d]
+            assert dock.y + dock.h == bar.y && dock.h == s.dock_h()
+        }
+    }
 }
 
-test "the details panel lies over the page, top to bottom, and nothing under it moves or is hit" {
+test "the details panel lies over the page and its tabs, and nothing under it moves or is hit" {
     let s = ready()
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
     s.unlocked = true
     let _ = s.open_editor("Edit db", .Replace)
     show(mut w, mut s)
-    let right = ui.key("root").child("main").child("right")
+    let right = main_id(ui.key("root")).child("right")
     let dock = right.child("page").child("dock")
     let .Some(before) = w.slab.shown.find(dock) else { assert false; return }
     let was = w.slab.shown.presented[before]
@@ -189,11 +202,11 @@ test "the details panel lies over the page, top to bottom, and nothing under it 
     show(mut w, mut s)
     let .Some(p) = w.slab.shown.find(right.child("over").child("drawer")) else { assert false; return }
     let .Some(d) = w.slab.shown.find(dock) else { assert false; return }
-    let .Some(l) = w.slab.shown.find(right.child("page").child("foot").child("lock")) else { assert false; return }
+    let .Some(l) = w.slab.shown.find(ui.key("root").child("whole").child("foot").child("lock")) else { assert false; return }
     let (panel, under, lock) = (w.slab.shown.presented[p], w.slab.shown.presented[d], w.slab.shown.presented[l])
-    assert panel.y == 0.0 && panel.h == 800.0 && std.f32.abs(panel.x + panel.w - 1280.0) < 1.0
+    assert panel.y == 0.0 && panel.h == 800.0 - BAR_H && std.f32.abs(panel.x + panel.w - 1280.0) < 1.0
     assert under.x == was.x && under.w == was.w
-    assert lock.x + lock.w <= panel.x
+    assert lock.y >= panel.y + panel.h
     // The second row of the table is under this point.
     let (x, y) = (1270.0f32, TOP_H + HEAD_H + ROW_H * 1.5)
     let sel = s.sel.clone()
