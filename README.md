@@ -1,7 +1,7 @@
 # Bloodlens
 
 [![Release](https://img.shields.io/github/v/release/laksamanakeris/bloodlens?display_name=tag&sort=semver)](https://github.com/laksamanakeris/bloodlens/releases/latest)
-[![License](https://img.shields.io/github/license/laksamanakeris/bloodlens)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Platform](https://img.shields.io/badge/macOS-15%2B%20Apple%20silicon-lightgrey?logo=apple)](#requirements)
 [![Written in Blood](https://img.shields.io/badge/written%20in-Blood-c8102e)](https://github.com/anomalyco/blood)
 
