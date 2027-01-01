@@ -448,7 +448,7 @@ pub fn App.settings(s: App) -> Settings {
     out
 }
 pub fn App.list_h(s: App) -> f32 { std.num.max(s.h - s.dock_h() - TOP_H - HEAD_H - FOOT_H, 0.0) }
-pub fn App.text_h(s: App) -> f32 { std.num.max(s.h - s.dock_h() - TOP_H - TABS_H, 0.0) }
+pub fn App.text_h(s: App) -> f32 { std.num.max(s.h - TOP_H - TABS_H, 0.0) }
 pub fn App.size(s: App, key: str, usual: f32) -> f32 { s.sizes.lookup_str(key) ?? usual }
 /// Width of the sidebar. The table and the details panel always keep room to be read.
 pub fn App.side_w(s: App) -> f32 { clamp(s.size("side", SIDE_W), 150.0, std.num.min(s.w - RAIL_W - 600.0, 480.0)) }
@@ -784,7 +784,7 @@ priv fn App.stop_text(mut s: App) {
     s.text_error = ""
 }
 
-priv fn App.close_drawer(mut s: App) {
+fn App.close_drawer(mut s: App) {
     s.stop_text()
     s.open = false
     s.reveal = false

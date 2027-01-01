@@ -158,20 +158,22 @@ fn edges(s: App, mut v: ui.View<Msg>) {
     if s.at_home() { return }
     let low = h - s.dock_h()
     let right = if s.open { w - s.drawer_w() } else { w }
-    if s.open { grip(s, mut v, "panel", ui.Rect { x: right - half, y: 0.0, w: GRIP, h: low }, false, { x => [("panel", w - x)] }) }
-    if s.docks.len() > 0 && !s.dock_folded { grip(s, mut v, "dock", ui.Rect { x: left, y: low - half, w: w - left, h: GRIP }, true, { y => [("dock", h - y)] }) }
+    if s.open { grip(s, mut v, "panel", ui.Rect { x: right - half, y: 0.0, w: GRIP, h }, false, { x => [("panel", w - x)] }) }
+    if s.docks.len() > 0 && !s.dock_folded { grip(s, mut v, "dock", ui.Rect { x: left, y: low - half, w: right - half - left, h: GRIP }, true, { y => [("dock", h - y)] }) }
     let half_w = s.panes()
-    if half_w.len() == 2 && !s.dock_folded { grip(s, mut v, "split", ui.Rect { x: left + half_w[0].1 - half, y: low + DOCK_BAR, w: GRIP, h: s.dock_h() - DOCK_BAR }, false, { x => [("split", x - left)] }) }
+    if half_w.len() == 2 && !s.dock_folded && left + half_w[0].1 + half < right { grip(s, mut v, "split", ui.Rect { x: left + half_w[0].1 - half, y: low + DOCK_BAR, w: GRIP, h: s.dock_h() - DOCK_BAR }, false, { x => [("split", x - left)] }) }
     if s.over { return }
-    let (ns_w, ws) = s.widths(std.num.max(right - left, 200.0))
+    let (ns_w, ws) = s.widths(std.num.max(w - left, 200.0))
     let x = left + 12.0 + CHECK_W
-    let spare = right - 12.0 - x - ns_w
+    let spare = w - 12.0 - x - ns_w
     for one in ws { spare -= one }
     spare = std.num.max(spare, 0.0)
     for c in 0..ws.len() {
         if ws[c] <= 0.0 { continue }
         let from = x
         x += ws[c]
+        // The details panel covers the rest.
+        if x + half >= right { break }
         grip(s, mut v, s.col_key(c), ui.Rect { x: x - half, y: TOP_H, w: GRIP, h: HEAD_H }, false, { at =>
             let out: Vec<(str, f32)> = []
             let to = trade(ws, c, at - from, spare)
@@ -431,27 +433,31 @@ fn main_view(s: App, mut v: ui.View<Msg>) {
     v.row("main", ui.Box { h: .Fill }) { mut v =>
         rail(s, mut v)
         sidebar(s, mut v)
-        let dock_h = s.dock_h()
-        v.col("right", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.row("up", ui.Box { h: .Fill }) { mut v =>
-        let mid = std.num.max(total - s.left_w() - shown, 200.0)
-        let mid_st = v.style(ui.Style { clip_children: true })
-        v.col("mid", ui.Box { style: mid_st, w: .Fixed(mid), h: .Fill }) { mut v =>
-            topbar(s, mut v, mid)
-            hair(mut v, "h1")
-            if s.over { health_page(s, mut v, mid) } else { table(s, mut v, mid) }
-            footer(s, mut v)
-        }
-        if open > 0.001 {
-            let clip = v.style(ui.Style { bg: .Some(panel()), clip_children: true })
-            v.row("drawer", ui.Box { style: clip, w: .Fixed(shown), h: .Fill }) { mut v =>
-                let edge = box_style(mut v, line())
-                v.rect("edge", ui.Box { style: edge, w: .Fixed(1.0), h: .Fill })
-                if s.open { drawer(s, mut v, full - 1.0) }
+        v.stack("right", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let wide = std.num.max(total - s.left_w(), 200.0)
+            // What the open details panel leaves in sight. The bars keep to it, so the filter and the
+            // lock stay within reach, and they take their place at once.
+            let free = if s.open { wide - full } else { wide }
+            let st = v.style(ui.Style { clip_children: true })
+            v.col("page", ui.Box { style: st, w: .Fixed(wide), h: .Fill }) { mut v =>
+                v.row("top", ui.Box { w: .Fixed(free), h: .Hug }) { mut v => topbar(s, mut v, free) }
+                hair(mut v, "h1")
+                if s.over { health_page(s, mut v, wide) } else { table(s, mut v, wide) }
+                footer(s, mut v, wide - free)
+                if s.docks.len() > 0 { dock(s, mut v, wide, s.dock_h()) }
             }
-        }
-        }
-        if s.docks.len() > 0 { dock(s, mut v, total - s.left_w(), dock_h) }
+            // The details panel lies over the page from top to bottom, so nothing below it moves.
+            if open > 0.001 {
+                v.row("over", ui.Box { h: .Fill }) { mut v =>
+                    v.spacer("x", .Fixed(wide - shown), .Fixed(1.0))
+                    let clip = v.style(ui.Style { bg: .Some(panel()), clip_children: true })
+                    v.row("drawer", ui.Box { style: clip, w: .Fixed(shown), h: .Fill }) { mut v =>
+                        let edge = box_style(mut v, line())
+                        v.rect("edge", ui.Box { style: edge, w: .Fixed(1.0), h: .Fill })
+                        if s.open { drawer(s, mut v, full - 1.0) }
+                    }
+                }
+            }
         }
     }
 }
@@ -702,8 +708,9 @@ fn bricks(mut v: ui.View<Msg>, ready: str, r: Row, plain: ui.StyleId) {
 }
 
 /// Freelens's colored bar. It turns orange while changes are allowed, so that can't be missed.
-fn footer(s: App, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style { bg: .Some(if s.unlocked { rgb(0x9a4d00) } else { rgb(0x00615d) }), pad: ui.Insets.xy(14.0, 0.0) })
+/// `covered` is how much of its right end lies under the details panel.
+fn footer(s: App, mut v: ui.View<Msg>, covered: f32) {
+    let st = v.style(ui.Style { bg: .Some(if s.unlocked { rgb(0x9a4d00) } else { rgb(0x00615d) }), pad: ui.Insets { left: 14.0, right: 14.0 + covered } })
     let small = text_style(mut v, ink(), 11.5, ui.FACE_REGULAR)
     v.row("foot", ui.Box { style: st, h: .Fixed(FOOT_H - 1.0), gap: 8.0, align: .Center }) { mut v =>
         icon(mut v, "d", if s.error.is_empty() { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 10.5, ink())

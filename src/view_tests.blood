@@ -47,7 +47,7 @@ test "a wheel over the table scrolls it the way the Mac says" {
     s.h = 160.0
     let w = ui.Scene.open<Msg>(4096, 1280.0, 160.0)
     show(mut w, mut s)
-    let list = middle(w, ui.key("root").child("main").child("right").child("up").child("mid").child("rows"))
+    let list = middle(w, ui.key("root").child("main").child("right").child("page").child("rows"))
     let ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: -20 * 16, t_ns: 1 }
     let .Some(e) = ev.input(list.0, list.1) else { assert false; return }
     w.input_with(mut s, e, draw, on_msg)
@@ -61,7 +61,7 @@ test "every hint of the details panel stays inside the window" {
     // Let the panel finish sliding in.
     for i in 1..60 { show(mut w, mut s); w.input_with(mut s, ui.Input.Tick { now_ns: i * 16_000_000 }, draw, on_msg) }
     show(mut w, mut s)
-    let bar = ui.key("root").child("main").child("right").child("up").child("drawer").child("d").child("t").child("tools")
+    let bar = ui.key("root").child("main").child("right").child("over").child("drawer").child("d").child("t").child("tools")
     for tool in [bar.child("lo"), bar.index(0).child("b"), bar.index(3).child("b"), bar.child("mo"), bar.child("x")] {
         let .Some(i) = w.slab.shown.find(tool.child("tip").child("b")) else { assert false; return }
         let r = w.slab.shown.presented[i]
@@ -83,7 +83,7 @@ test "a mouse can place the caret, select and type in the editor" {
     assert s.dock_doc(id, "kind: Pod\nspec:\n  a: 1\n")
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
     show(mut w, mut s)
-    let pane = ui.key("root").child("main").child("right").child("dock").child("panes").child("body").index(s.docks[0].id).child("edit")
+    let pane = ui.key("root").child("main").child("right").child("page").child("dock").child("panes").child("body").index(s.docks[0].id).child("edit")
     let .Some(i) = w.slab.shown.find(pane) else { assert false; return }
     let r = w.slab.shown.presented[i]
     let y = r.y + LINE_H * 1.5
@@ -103,7 +103,7 @@ test "a mouse can place the caret, select and type in the editor" {
 test "a tick box marks a row without opening it" {
     let s = ready()
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
-    let rows = ui.key("root").child("main").child("right").child("up").child("mid").child("rows")
+    let rows = ui.key("root").child("main").child("right").child("page").child("rows")
     click(mut w, mut s, rows.index(0).child("check"))
     click(mut w, mut s, rows.index(2).child("check"))
     assert s.marks == ["3", "2"] && !s.open && s.sel.is_empty()
@@ -169,7 +169,39 @@ test "the status bar follows a dragged edge at once" {
     show(mut w, mut s)
     s.update(.Resize([("side", 300.0)]))
     show(mut w, mut s)
-    let foot = ui.key("root").child("main").child("right").child("up").child("mid").child("foot")
+    let foot = ui.key("root").child("main").child("right").child("page").child("foot")
     let .Some(i) = w.slab.shown.find(foot) else { assert false; return }
     assert w.slab.shown.presented[i].x == s.left_w()
+}
+
+test "the details panel lies over the page, top to bottom, and nothing under it moves or is hit" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    s.unlocked = true
+    let _ = s.open_editor("Edit db", .Replace)
+    show(mut w, mut s)
+    let right = ui.key("root").child("main").child("right")
+    let dock = right.child("page").child("dock")
+    let .Some(before) = w.slab.shown.find(dock) else { assert false; return }
+    let was = w.slab.shown.presented[before]
+    s.update(.Row(0))
+    for i in 1..60 { show(mut w, mut s); w.input_with(mut s, ui.Input.Tick { now_ns: i * 16_000_000 }, draw, on_msg) }
+    show(mut w, mut s)
+    let .Some(p) = w.slab.shown.find(right.child("over").child("drawer")) else { assert false; return }
+    let .Some(d) = w.slab.shown.find(dock) else { assert false; return }
+    let .Some(l) = w.slab.shown.find(right.child("page").child("foot").child("lock")) else { assert false; return }
+    let (panel, under, lock) = (w.slab.shown.presented[p], w.slab.shown.presented[d], w.slab.shown.presented[l])
+    assert panel.y == 0.0 && panel.h == 800.0 && std.f32.abs(panel.x + panel.w - 1280.0) < 1.0
+    assert under.x == was.x && under.w == was.w
+    assert lock.x + lock.w <= panel.x
+    // The second row of the table is under this point.
+    let (x, y) = (1270.0f32, TOP_H + HEAD_H + ROW_H * 1.5)
+    let sel = s.sel.clone()
+    w.input_with(mut s, ui.Input.Move { x, y }, draw, on_msg)
+    w.input_with(mut s, ui.Input.Down { x, y }, draw, on_msg)
+    w.input_with(mut s, ui.Input.Up { x, y }, draw, on_msg)
+    assert s.open && s.sel == sel
+    // A new tab would be covered, so the panel makes way.
+    let _ = s.open_editor("Edit web", .Replace)
+    assert !s.open
 }
