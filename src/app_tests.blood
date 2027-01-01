@@ -250,13 +250,26 @@ test "the overview counts each object once as it changes" {
     let s = App {}
     s.update(.Go(at("t")))
     s.apply(.Connected { at: at("t"), ms: 1 })
-    let id = s.gauges[0].id
+    let .Some(g) = s.gauges.find_index({ g => s.kinds[g.kind].resource == "pods" }) else { assert false; return }
+    let id = s.gauges[g].id
     let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Status", wide: false }]
     s.apply(.Page { id, page: Page { cols: move cols, rows: [row("1", "a", "Running"), row("2", "b", "Pending")] }, first: true, last: true })
     s.apply(.Changes { id, items: change(.Modified, row("2", "b", "CrashLoopBackOff")) })
-    assert s.gauges[0].counts == [1, 0, 1, 0, 0]
+    assert s.gauges[g].counts == [1, 0, 1, 0, 0]
     s.apply(.Changes { id, items: change(.Deleted, row("1", "a", "Running")) })
-    assert s.gauges[0].counts == [0, 0, 1, 0, 0] && s.gauges[0].total() == 1
+    assert s.gauges[g].counts == [0, 0, 1, 0, 0] && s.gauges[g].total() == 1
+}
+
+test "the overview starts with the node count and their status" {
+    let s = App {}
+    s.update(.Go(at("t")))
+    s.apply(.Connected { at: at("t"), ms: 1 })
+    assert s.over && s.kinds[s.gauges[0].kind].resource == "nodes"
+    let id = s.gauges[0].id
+    let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Status", wide: false }]
+    let nodes: Vec<Row> = [row("1", "node-1", "Ready"), row("2", "node-2", "NotReady"), row("3", "node-3", "Ready")]
+    s.apply(.Page { id, page: Page { cols: move cols, rows: move nodes }, first: true, last: true })
+    assert s.gauges[0].total() == 3 && s.gauges[0].counts == [2, 0, 1, 0, 0]
 }
 
 test "settings survive a round trip" {

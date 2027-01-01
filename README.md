@@ -123,7 +123,7 @@ If the connection fails, the app stays on this page and shows the cause.
 | Area | Features |
 |---|---|
 | Lists | Every kind the cluster has, custom resources too. Live updates, filter, sort, tick several rows and act on them at once |
-| Overview | CPU, memory, network, health of all workloads, recent warnings. Click Warnings to fold them away |
+| Overview | CPU, memory, network, node count and status, health of all workloads, recent warnings. Click Warnings to fold them away |
 | Details | Charts, containers, probes, conditions, events, certificates, and links to every related object |
 | Logs | All pods of a workload in one view, by time. Pick a container, find, show times, see the run before a crash, save to a file |
 | Terminals | Tabs for your own shell on this cluster, a pod, a debug container or a node |

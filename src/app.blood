@@ -4,8 +4,9 @@ namespace bloodlens
 
 pub const ROW_H: f32 = 30.0
 pub const LINE_H: f32 = 18.0
-/// The strip of cluster badges, then the sidebar.
-pub const RAIL_W: f32 = 60.0
+/// The strip of cluster badges, then the sidebar. Wide enough for the Mac's three window buttons
+/// and a margin past them, so the sidebar line clears them and the strip's controls share their axis.
+pub const RAIL_W: f32 = 90.0
 pub const SIDE_W: f32 = 216.0
 pub const TEXT_PT: f32 = 11.5
 pub const TOP_H: f32 = 52.0
@@ -525,8 +526,15 @@ priv fn App.load(mut s: App) {
     s.sel = ""
     s.marks.clear()
     if s.over {
+        // Nodes first: what the workloads run on, and how many are ready.
+        let order: Vec<u64> = []
         for i in 0..s.kinds.len() {
-            if s.kinds[i].section != .Workloads { continue }
+            if s.kinds[i].group.is_empty() && s.kinds[i].resource == "nodes" { order.push(i) }
+        }
+        for i in 0..s.kinds.len() {
+            if s.kinds[i].section == .Workloads { order.push(i) }
+        }
+        for i in order {
             let id = s.id()
             s.gauges.push(Gauge { kind: i, id })
             s.out.push(.Watch { id, path: s.kinds[i].path(s.ns, "") })

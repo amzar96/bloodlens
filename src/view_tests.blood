@@ -219,6 +219,39 @@ test "the details panel lies over the page and its tabs, and nothing under it mo
     assert !s.open
 }
 
+test "the theme button sits centered under the window buttons, clear of the sidebar" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    let rail = main_id(ui.key("root")).child("rail")
+    let look = rail.child("look").child("theme")
+    let .Some(ri) = w.slab.shown.find(rail) else { assert false; return }
+    let .Some(ti) = w.slab.shown.find(look) else { assert false; return }
+    let (r, t) = (w.slab.shown.presented[ri], w.slab.shown.presented[ti])
+    assert std.f32.abs((t.x + t.w / 2.0) - (r.x + r.w / 2.0)) < 1.0
+    // Its hint opens to the right, inside the window, instead of off the left edge.
+    let tip = look.child("tip").child("b")
+    let .Some(li) = w.slab.shown.find(tip) else { assert false; return }
+    let l = w.slab.shown.presented[li]
+    assert l.x >= t.x + t.w && l.x + l.w <= 1280.0
+}
+
+test "the details overview scrolls with the wheel" {
+    let s = ready()
+    s.update(.Row(0))
+    for i in 0..80 { s.events.push("Normal\tScheduled\tok\tline $i") }
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    for i in 1..60 { show(mut w, mut s); w.input_with(mut s, ui.Input.Tick { now_ns: i * 16_000_000 }, draw, on_msg) }
+    show(mut w, mut s)
+    let over = ui.key("root").child("whole").child("main").child("right").child("over").child("drawer").child("d").child("over")
+    let .Some(oi) = w.slab.shown.find(over) else { assert false; return }
+    let r = w.slab.shown.presented[oi]
+    let before = w.scroll_of(over)
+    w.input_with(mut s, ui.Input.Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy: 320.0 }, draw, on_msg)
+    show(mut w, mut s)
+    assert w.scroll_of(over) > before
+}
+
 test "the light theme swaps the surfaces and ink" {
     let dark = App {}
     let light = App { light: true }

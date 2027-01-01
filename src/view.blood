@@ -206,6 +206,9 @@ fn edges(s: App, mut v: ui.View<Msg>) {
 
 // Shared parts --------------------------------------------------------------------------------------
 
+@derive(Copy, Eq)
+enum TipSide { Below, Right }
+
 /// A hint under the thing it is in, shown while the pointer is over it. It ends at the thing's
 /// right edge, so it never leaves the window.
 fn tip(s: App, mut v: ui.View<Msg>, w: f32, h: f32, text: str) {
@@ -221,12 +224,27 @@ fn tip(s: App, mut v: ui.View<Msg>, w: f32, h: f32, text: str) {
     }
 }
 
+/// A hint to the right of a control at the window's left edge, where a hint below or to the left
+/// would be cut off.
+fn tip_right(s: App, mut v: ui.View<Msg>, w: f32, h: f32, text: str) {
+    let f = font(11.5, ui.FACE_MEDIUM)
+    let st = v.style(ui.Style {
+        overlay: true, blocks_input: false, bg: .Some(tip_bg(s)), border: .Some(line(s)), border_w: 1.0, color: .Some(on_color()), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0)
+        font: f, opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true
+    })
+    let wide = v.measure_text(text, f) + 18.0
+    v.row("tip", ui.Box { w: .Fixed(w + wide + 6.0), h: .Fixed(h), align: .Center }) { mut v =>
+        v.spacer("s", .Fixed(w + 6.0), .Fixed(1.0))
+        v.row("b", ui.Box { style: st, w: .Fixed(wide), h: .Fixed(23.0), align: .Center }) { mut v => v.text("t", text, v.style(ui.Style { color: .Some(on_color()), font: f, opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })) }
+    }
+}
+
 /// A square button with only an icon. `label` is its hint and its name for a screen reader.
-fn tool(s: App, mut v: ui.View<Msg>, key: str, name: str, label: str, c: ui.Color, msg: Msg) {
+fn tool(s: App, mut v: ui.View<Msg>, key: str, name: str, label: str, c: ui.Color, msg: Msg, side: TipSide = .Below) {
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(s, 0.12)), pressed_bg: .Some(tint(s, 0.18)), radius: 6.0 })
     v.stack(key, ui.Box { style: st, w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
         v.col("c", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v => icon(mut v, "i", name, 12.5, c) }
-        tip(s, mut v, 28.0, 28.0, label)
+        if side is .Right { tip_right(s, mut v, 28.0, 28.0, label) } else { tip(s, mut v, 28.0, 28.0, label) }
     }
     v.on_click(msg.clone())
     v.describe_label(label)
@@ -303,8 +321,8 @@ fn rail(s: App, mut v: ui.View<Msg>) {
                 v.describe_label(shown)
             }
         }
-        v.col("look", ui.Box { pad: ui.Insets { bottom: 10.0 } }) { mut v =>
-            tool(s, mut v, "theme", if s.light { "moon" } else { "sun.max" }, if s.light { "Dark theme" } else { "Light theme" }, muted(s), .UseTheme(!s.light))
+        v.col("look", ui.Box { w: .Fixed(RAIL_W), align: .Center, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+            tool(s, mut v, "theme", if s.light { "moon" } else { "sun.max" }, if s.light { "Dark theme" } else { "Light theme" }, muted(s), .UseTheme(!s.light), .Right)
         }
     }
 }
@@ -486,7 +504,8 @@ fn main_view(s: App, mut v: ui.View<Msg>) {
                 if open > 0.001 {
                     v.row("over", ui.Box { h: .Fill }) { mut v =>
                         v.spacer("x", .Fixed(wide - shown), .Fixed(1.0))
-                        let clip = v.style(ui.Style { bg: .Some(panel(s)), clip_children: true })
+                        // Blocks input (wheel included) from reaching the page under the drawer.
+                        let clip = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(panel(s)), clip_children: true })
                         v.row("drawer", ui.Box { style: clip, w: .Fixed(shown), h: .Fill }) { mut v =>
                             let edge = box_style(mut v, line(s))
                             v.rect("edge", ui.Box { style: edge, w: .Fixed(1.0), h: .Fill })
