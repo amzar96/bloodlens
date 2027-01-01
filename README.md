@@ -25,7 +25,7 @@ We checked this table on 1 January 2027.
 | | Bloodlens | Freelens 2.2.0 | Lens |
 |---|---|---|---|
 | Price | No paid plan | Free | Free Personal plan with limits [1]. Plus costs $25 a month, paid yearly |
-| Source code | Public, no license yet | Public, MIT | Not checked |
+| Source code | Public, MIT | Public, MIT | Not checked |
 | Systems | macOS | macOS, Windows, Linux | macOS, Windows, Linux |
 | Built with | Blood, native window | TypeScript, Electron | Not checked |
 | Size | 5 MB app, 3 MB as a zip | 205 MB download (macOS arm64) | Not checked |
@@ -168,3 +168,7 @@ If the connection fails, the app stays on this page and shows the cause.
 - `src/app.blood` holds the state. `src/view.blood` draws the state. Neither file does I/O.
 - Lists use the Table format of the server. Thus, custom resources need no extra code.
 - `BLOODLENS_TRACE=1` prints the start times.
+
+## License
+
+[MIT](LICENSE)
