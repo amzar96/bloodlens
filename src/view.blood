@@ -848,6 +848,7 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
     v.list("rows", ui.Box { style: clip, h: .Fill }, at) { mut v =>
         let main = v.style(ui.Style { color: .Some(ink(s)), font: font(12.5, ui.FACE_MEDIUM), pad: ui.Insets.xy(6.0, 0.0) })
         let rest = v.style(ui.Style { color: .Some(soft(s)), font: f, pad: ui.Insets.xy(6.0, 0.0) })
+        let ready_clip = v.style(ui.Style { clip_children: true })
         for i in first..end {
             let r = s.shown[i]
             let on = !s.sel.is_empty() && s.rows[r].uid == s.sel
@@ -870,7 +871,11 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
                     let text = cut(mut v, raw, ws[c] - 12.0, if c == 0 { font(12.5, ui.FACE_MEDIUM) } else { f })
                     let tone = if scans { level_tone(s.cols[c].name, raw) } else if s.cols[c].name == "Ready" { ready_tone(raw) } else if c == 0 { Tone.None } else { tone_of(raw) }
                     let cs = if c == 0 { main } else if tone is .None { rest } else { v.style(ui.Style { color: .Some(tone_color(s, tone)), font: f, pad: ui.Insets.xy(6.0, 0.0) }) }
-                    v.col_at("cell", c, ui.Box { w: .Fixed(ws[c]) }) { mut v => if pods && s.cols[c].name == "Ready" { bricks(s, mut v, raw, s.rows[r], cs) } else { v.text("c", text, cs) } }
+                    if pods && s.cols[c].name == "Ready" {
+                        v.col_at("cell", c, ui.Box { style: ready_clip, w: .Fixed(ws[c]) }) { mut v => bricks(s, mut v, raw, s.rows[r], cs, ws[c]) }
+                    } else {
+                        v.col_at("cell", c, ui.Box { w: .Fixed(ws[c]) }) { mut v => v.text("c", text, cs) }
+                    }
                 }
             }
             v.on_click(.Row(r))
@@ -892,17 +897,30 @@ fn check(s: App, mut v: ui.View<Msg>, on: bool, some: bool, label: str, msg: Msg
     v.describe_label(label)
 }
 
-/// One square per container, `1/2` being one ready and one not.
-fn bricks(s: App, mut v: ui.View<Msg>, ready: str, r: Row, plain: ui.StyleId) {
+/// One square per container, `1/2` being one ready and one not. Squares shrink to stay inside
+/// the column, or fall back to the text when they would be too small.
+fn bricks(s: App, mut v: ui.View<Msg>, ready: str, r: Row, plain: ui.StyleId, avail: f32) {
     let f = ready.split("/")
     let have = std.num.parse_u64(f[0]) ?? 0
     let want = if f.len() == 2 { std.num.parse_u64(f[1]) ?? 0 } else { 0 }
-    if want == 0 || want > 6 { v.text("c", ready, plain); return }
+    if want == 0 || want > 6 {
+        let text = cut(mut v, ready, std.num.max(avail - 12.0, 0.0), font(12.5, ui.FACE_REGULAR))
+        v.text("c", text, plain)
+        return
+    }
     let done = r.cells.find_index({ c => c == "Completed" }) is .Some(_)
-    v.row("b", ui.Box { gap: 3.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+    let gap: f32 = 3.0
+    let inner = std.num.max(avail - 12.0, 0.0)
+    let size = std.num.min(9.0, (inner - gap * (want - 1).to_f32()) / want.to_f32())
+    if size < 3.0 {
+        let text = cut(mut v, ready, std.num.max(avail - 12.0, 0.0), font(12.5, ui.FACE_REGULAR))
+        v.text("c", text, plain)
+        return
+    }
+    v.row("b", ui.Box { gap, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
         for i in 0..want {
             let st = v.style(ui.Style { bg: .Some(if i < have { tone_color(s, .Ok) } else if done { muted(s) } else { tone_color(s, .Busy) }), radius: 2.0 })
-            v.col_ix(i, ui.Box { style: st, w: .Fixed(9.0), h: .Fixed(9.0) }) { mut _v => () }
+            v.col_ix(i, ui.Box { style: st, w: .Fixed(size), h: .Fixed(size) }) { mut _v => () }
         }
     }
 }

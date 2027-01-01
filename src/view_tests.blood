@@ -376,6 +376,23 @@ test "a clickable fact shows a pointer cursor and an arrow" {
     assert w.slab.shown.find(row.child("l").child("go")) is .Some(_)
 }
 
+test "ready bricks shrink to stay inside a narrow column" {
+    let s = ready()
+    let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Ready", wide: false }, Col { name: "Status", wide: false }]
+    let rows: Vec<Row> = [Row { uid: "r1", ns: "shop", name: "web-1", created: 1, cells: ["web-1", "4/4", "Running"] }]
+    s.apply(.Page { id: s.table, page: Page { cols, rows }, first: true, last: true })
+    s.sizes.insert("pods./Name", 200.0)
+    s.sizes.insert("pods./Ready", 44.0)
+    s.sizes.insert("pods./Status", 120.0)
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    let cell = page_id(ui.key("root")).child("rows").index(0).child("cell").index(1)
+    let .Some(ci) = w.slab.shown.find(cell) else { assert false; return }
+    let .Some(bi) = w.slab.shown.find(cell.child("b")) else { assert false; return }
+    let (cr, br) = (w.slab.shown.presented[ci], w.slab.shown.presented[bi])
+    assert br.x + br.w <= cr.x + cr.w + 0.1
+}
+
 test "the namespace header lines up with the other headers" {
     let s = ready()
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
