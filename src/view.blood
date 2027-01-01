@@ -211,9 +211,17 @@ fn edges(s: App, mut v: ui.View<Msg>) {
         if wc <= 0.0 { continue }
         let from = x
         x += wc
-        if c == NS_COL { continue }
-        // The details panel covers the rest.
         if x + half >= right { break }
+        if c == NS_COL {
+            grip(s, mut v, s.ns_key(), ui.Rect { x: x - half, y: TOP_H, w: GRIP, h: HEAD_H }, false, { at =>
+                let out: Vec<(str, f32)> = []
+                let (nw, to) = trade_ns(ns_w, ws, s.order.clone(), pos, at - from, spare)
+                out.push((s.ns_key(), nw))
+                for n in 0..to.len() { out.push((s.col_key(n), to[n])) }
+                out
+            })
+            continue
+        }
         grip(s, mut v, s.col_key(c), ui.Rect { x: x - half, y: TOP_H, w: GRIP, h: HEAD_H }, false, { at =>
             let out: Vec<(str, f32)> = []
             let to = trade_order(ws, s.order.clone(), pos, at - from, spare)
@@ -679,7 +687,11 @@ pub fn fit_cols(cols: Vec<Col>, wants: Vec<f32>, w: f32) -> Vec<f32> {
 /// user dragged keep their width, and shrink together when the row is too narrow for them.
 pub fn App.widths(s: App, w: f32) -> (f32, Vec<f32>) {
     let body = std.num.max(w - 24.0 - CHECK_W, 100.0)
-    let ns_w: f32 = if s.kinds.len() > 0 && s.kinds[s.kind].namespaced && s.ns.is_empty() { std.num.min(150.0, body * 0.2) } else { 0.0 }
+    let ns_w: f32 = if s.kinds.len() > 0 && s.kinds[s.kind].namespaced && s.ns.is_empty() {
+        let usual = std.num.min(150.0, body * 0.2)
+        let want = s.sizes.lookup_str(s.ns_key()) ?? usual
+        clamp(want, COL_MIN, std.num.max(body - 80.0, COL_MIN))
+    } else { 0.0 }
     let out = fit_cols(s.cols, s.wants, body - ns_w)
     let kept = false
     let sum: f32 = 0.0
@@ -697,6 +709,8 @@ pub fn App.widths(s: App, w: f32) -> (f32, Vec<f32>) {
 }
 /// The name of a column's width in `App.sizes`.
 pub fn App.col_key(s: App, c: u64) -> str { "${s.kinds[s.kind].star()}/${s.cols[c].name}" }
+/// The name of the namespace column's width in `App.sizes`.
+pub fn App.ns_key(s: App) -> str { "${s.kinds[s.kind].star()}/Namespace" }
 
 /// Width of a display column: the namespace column has its own width, hidden ones are 0.
 pub fn order_width(c: u64, ns_w: f32, ws: Vec<f32>) -> f32 {
@@ -704,6 +718,21 @@ pub fn order_width(c: u64, ns_w: f32, ws: Vec<f32>) -> f32 {
 }
 
 pub const COL_MIN: f32 = 40.0
+/// Makes the namespace column `want` wide, taking from or giving to the next visible column.
+pub fn trade_ns(ns_w: f32, ws: Vec<f32>, order: Vec<u64>, pos: u64, want: f32, spare: f32) -> (f32, Vec<f32>) {
+    let out = ws.clone()
+    let next = pos
+    for n in pos + 1..order.len() {
+        let x = order[n]
+        if x != NS_COL && x < out.len() && out[x] > 0.0 { next = n; break }
+    }
+    let give = if next == pos { 0.0 } else { std.num.max(out[order[next]] - COL_MIN, 0.0) }
+    let now = clamp(want, COL_MIN, ns_w + spare + give)
+    let over = now - ns_w - spare
+    if over > 0.0 && next != pos { out[order[next]] -= over }
+    (now, out)
+}
+
 /// Makes column `c` `want` wide. It grows into the row's `spare` room first and then into the next
 /// visible column, so nothing leaves the row.
 pub fn trade_order(ws: Vec<f32>, order: Vec<u64>, pos: u64, want: f32, spare: f32) -> Vec<f32> {

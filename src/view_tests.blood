@@ -350,6 +350,18 @@ test "a clickable fact shows a pointer cursor and an arrow" {
     assert w.slab.shown.find(row.child("l").child("go")) is .Some(_)
 }
 
+test "the namespace column can be resized and keeps its width" {
+    let s = ready()
+    let (before, _) = s.widths(1280.0 - s.left_w())
+    assert before > 0.0 && s.sizes.lookup_str(s.ns_key()) is .None
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    pull(mut w, mut s, s.ns_key(), 40.0, 0.0)
+    let (after, _) = s.widths(1280.0 - s.left_w())
+    assert std.f32.abs(after - before - 40.0) < 0.1
+    let sizes = s.settings().sizes
+    assert sizes.find_index({ z => z.0 == s.ns_key() }) is .Some(_)
+}
+
 test "a column header sorts on click and moves on drag" {
     let s = ready()
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
