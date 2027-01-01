@@ -1,118 +1,83 @@
-<p align="center"><img src="icon.svg" width="160" alt="Bloodlens logo: a drop of blood that holds a camera lens"></p>
+# Bloodlens
 
-<h1 align="center">Bloodlens</h1>
+[![Release](https://img.shields.io/github/v/release/laksamanakeris/bloodlens?display_name=tag&sort=semver)](https://github.com/laksamanakeris/bloodlens/releases/latest)
+[![License](https://img.shields.io/github/license/laksamanakeris/bloodlens)](LICENSE)
+[![Platform](https://img.shields.io/badge/macOS-15%2B%20Apple%20silicon-lightgrey?logo=apple)](#requirements)
+[![Written in Blood](https://img.shields.io/badge/written%20in-Blood-c8102e)](https://github.com/anomalyco/blood)
 
-<p align="center">A small, fast Kubernetes desktop app for macOS, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</p>
+<img src="icon.svg" alt="Bloodlens logo" width="110" align="left">
 
-Bloodlens does the daily work of Lens and Freelens.
+Bloodlens is a free and open-source user interface for Kubernetes clusters.
+It is a native application for macOS, written in [Blood](https://github.com/anomalyco/blood).
+It shows the resources of a cluster, and it can change them.
+Each cluster starts read-only until you unlock it.
+
+<br clear="left">
+
+![Pods of a test cluster, with the details of one pod and the logs of a workload](docs/pods.png)
+
+## Requirements
+
+- A Mac with Apple silicon and macOS 15 or later.
+- `kubectl`. To install it, run `brew install kubectl`.
+- `helm` 3 or 4, for the Helm pages only. To install it, run `brew install helm`.
+
 Blood is pre-alpha, and its maker says not to use it in production. Use test clusters first.
 
-<p align="center"><b><a href="https://github.com/laksamanakeris/bloodlens/releases/latest">Download for macOS</a></b> (Apple silicon, macOS 15 or later)</p>
-
-![The overview of a cluster: CPU, memory, the health of all workloads, and recent warnings](docs/overview.png)
-
-## Why try Bloodlens
-
-- **It starts fast.** The first frame shows in 0.21 to 0.33 seconds on an Apple M4 Pro. The first start after a build took 0.72 seconds.
-- **It is small.** The app uses 5 MB on disk. It does not contain a web browser.
-- **It is safe by default.** Each cluster starts read-only. You must unlock a cluster before you can change it.
-- **It has no paid plan.** Security reports, GitOps, split tabs and cloud search are in the app. In Lens, these need a paid plan.
-- **It is private.** There is no account, no usage data and no update check.
-- **It works with large lists.** We deleted 5,000 pods at once in a test. The app dropped no frames in the traces that we read.
-
-Use Freelens or Lens if you need Windows, Linux, extensions, or a mature product.
-
-## Comparison
-
-We checked this table on 1 January 2027.
-
-| | Bloodlens | Freelens 2.2.0 | Lens |
-|---|---|---|---|
-| Price | No paid plan | Free | Free Personal plan with limits [1]. Plus costs $25 a month, paid yearly |
-| Source code | Public, MIT | Public, MIT | Not checked |
-| Systems | macOS | macOS, Windows, Linux | macOS, Windows, Linux |
-| Built with | Blood, native window | TypeScript, Electron | Not checked |
-| Size | 5 MB app, 3 MB as a zip | 205 MB download (macOS arm64) | Not checked |
-| Account | Not necessary | Not necessary | Necessary to activate |
-| `kubectl` and `helm` | You install them | In the app | Not checked |
-| Helm releases and charts | Yes | Yes | Yes |
-| Pinned clusters (hotbar) | Yes | Yes | Paid plan |
-| Show and revert YAML edits | Yes | Not found | Paid plan |
-| Split tabs and more windows | Yes | Not found | Paid plan |
-| Vulnerability reports (Trivy Operator) | Yes | Not found | Paid plan |
-| Flux | Yes | Extension | Paid plan |
-| Argo CD | Yes | Not found | Paid plan |
-| External Secrets | Yes | Extension | Paid plan |
-| KEDA and Karpenter | Yes | Extension | Paid plan (Autoscaling) |
-| Find clusters in AWS, Azure, Google Cloud | Yes | Not found | Paid plan |
-| Extensions | No | Yes | Paid plan |
-| AI chat | No | Extension | Paid plan |
-| Cost figures | No | Not found | Paid plan |
-
-[1] An organization with more than $10 million in yearly revenue or funding must buy a plan.
-
-- "Not found" means that we searched the Freelens 2.2.0 source code and its official extensions. Other extensions can add these features.
-- We did not measure the start time of Freelens or Lens.
-- Some Bloodlens features have had few tests. Read [Limits](#limits).
-
-Sources: [Freelens 2.2.0](https://github.com/freelensapp/freelens/releases/tag/v2.2.0),
-[Freelens repositories](https://github.com/orgs/freelensapp/repositories),
-[Lens prices](https://lenshq.io/pricing),
-[Lens activation](https://docs.lenshq.io/k8slens/getting-started/activate-lens-desktop/),
-[Lens systems](https://docs.lenshq.io/k8slens/getting-started/install-lens/).
-
-## Screenshots
-
-All pictures show a test cluster.
-
-**Security reports.** The worst image is first. The panel shows each vulnerability.
-
-![A list of vulnerability reports, with the findings of one image in the side panel](docs/security.png)
-
-**Logs.** All pods of one workload are in one view.
-
-![A deployment, with the logs of its two pods in one tab](docs/logs.png)
-
-**Split tabs.** A YAML editor is next to a terminal. The orange bar shows that changes are unlocked.
-
-![A YAML editor on the left, and a terminal on the right](docs/split.png)
-
-**Pod details.** Each related object is a link.
-
-![A pod with its charts, its security reports and its related objects](docs/pods.png)
-
-## Install
-
-You need these:
-
-- A Mac with Apple silicon and macOS 15 or later
-- `kubectl`: run `brew install kubectl`
-- `helm` 3 or 4, for the Helm pages only: run `brew install helm`
-
-Then do these steps:
+## Downloads
 
 1. Download `Bloodlens-macos-arm64.zip` from the [latest release](https://github.com/laksamanakeris/bloodlens/releases/latest).
 2. Open the zip, and move `Bloodlens` to the `Applications` folder.
-3. Open `Bloodlens`. macOS blocks it, because the app has no Apple Developer signature yet.
+3. Open `Bloodlens`. macOS blocks it, because the app has no Apple Developer signature.
 4. Open **System Settings**, then **Privacy & Security**. Click **Open Anyway** next to the message about Bloodlens.
 
 macOS asks for this one time for each version.
 Each release shows the SHA-256 of its zip. To compare it, run `shasum -a 256 Bloodlens-macos-arm64.zip`.
 
-## Build it yourself
+## Comparison
 
-You need Blood 0.0.26. macOS does not block an app that you build.
+### Speed and memory
 
-```sh
-git clone https://github.com/laksamanakeris/bloodlens && cd bloodlens
-./bundle.sh && open dist/Bloodlens.app
-```
+| | Bloodlens 0.1.1 | Freelens 2.2.0 |
+|---|---|---|
+| Start to first page | 0.19 s (0.18 to 0.61) | 1.26 s (1.15 to 1.60) |
+| Start to a list of 1,000 pods | 0.23 s (0.21 to 0.65) | 1.78 s (1.64 to 2.13) |
+| Memory with that list open | 240 MB (240 to 242) | 640 MB (640 to 807) |
+| Size on disk | 5 MB | 587 MB |
 
-Run the tests:
+Each value is the median. The lowest and highest values are in parentheses.
 
-```sh
-blood test
-```
+How we measured, on 1 January 2027:
+
+- The Mac was an Apple M4 Pro with 48 GB of memory and macOS 26. The cluster was a local minikube.
+- We started each app five times, in turns. We read the memory in three of these runs, 12 seconds after the list opened.
+- The first start of each app was its slowest.
+- Memory is the footprint of the app and all its child processes, from the macOS `footprint` tool.
+- Bloodlens opened the cluster from its command line. A script clicked through the pages of Freelens.
+- Freelens had a new profile, no extensions, and no access to the home folder.
+- We did not measure Lens, because it needs an account to start.
+
+### Technical
+
+| | Bloodlens 0.1.1 | Freelens 2.2.0 | Lens 2026.12 |
+|---|---|---|---|
+| Language | Blood | TypeScript | Not checked |
+| User interface | Native window, drawn on the GPU | Electron 44 | Electron 45 |
+| Systems | macOS 15 or later | macOS 13 or later, Windows, Linux | macOS 13 or later, Windows, Linux |
+| Processors | Apple silicon | Apple silicon, Intel, ARM | Not checked |
+| Access to the cluster | `kubectl proxy` on a Unix socket | `freelens-k8s-proxy` | Not checked |
+| `kubectl` and `helm` | You install them | In the app | Not checked |
+| Extensions | No | Yes | Yes |
+| Size on disk | 5 MB | 587 MB | 621 MB |
+
+## Screenshots
+
+All pictures show a test cluster.
+
+| | |
+|---|---|
+| ![The overview of a cluster](docs/overview.png) Overview | ![Vulnerability reports, with the findings of one image](docs/security.png) Security reports |
+| ![The logs of a deployment with two pods](docs/logs.png) Logs of all pods in a workload | ![A YAML editor and a terminal, side by side](docs/split.png) Editor and terminal, side by side |
 
 ## Clusters
 
@@ -145,6 +110,7 @@ If the connection fails, the app stays on this page and shows the cause.
 | Security | What the Trivy Operator found: vulnerabilities, risky settings and secrets in images, the worst first. Save every finding as CSV |
 | Windows | Two tabs side by side, and more windows. Each window has its own lock on changes |
 | Favorites | Right-click a kind in the sidebar to keep it at the top |
+| Details panel | It lies over the page. It closes when you open a log, a terminal or an editor |
 | Sizes | Drag the edge of the sidebar, the details panel, the tabs below or a column. Double-click an edge for its usual size. The app remembers them |
 
 - CPU and memory in tables come from metrics-server.
@@ -199,7 +165,22 @@ If the connection fails, the app stays on this page and shows the cause.
 - The app runs on macOS 15 or later, on Apple silicon only. We tested it on one Mac.
 - The app has no Apple Developer signature. macOS blocks a downloaded copy until you allow it.
 
-## How it works
+## Development
+
+You need Blood 0.0.26. macOS does not block an app that you build.
+
+```sh
+git clone https://github.com/laksamanakeris/bloodlens && cd bloodlens
+./bundle.sh && open dist/Bloodlens.app
+```
+
+Run the tests:
+
+```sh
+blood test
+```
+
+How the code is divided:
 
 - `src/engine.blood` runs on its own thread. It owns the proxy, the sockets and the JSON parser.
 - `src/app.blood` holds the state. `src/view.blood` draws the state. Neither file does I/O.
