@@ -18,8 +18,12 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
     let engine = Engine.start()?
     let args = std.os.args()
     let s = App { mono: std.sys.Clock.now(), wall: wall_s() }
-    s.restore(read_settings())
-    if args.len() > 0 { s.update(.Go(Target { name: args[0].clone() })) }
+    let kept = read_settings()
+    // What the file holds, to tell when another window changed it.
+    let known = print_settings(kept)
+    let looked: u64 = 0
+    s.restore(move kept)
+    if args.len() > 0 && !args[0].is_empty() { s.update(.Go(Target { file: if args.len() > 1 { args[1].clone() } else { "" }, name: args[0].clone() })) }
     let r = ui.app.Runner.open<ui.app.Main, Wake>()
     r.set_quit_policy(.LastWindowClosed)
     let ready = engine.ready_fd
@@ -33,6 +37,18 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
     let seen: u64 = 0
     let running = true
     while running {
+        if s.save {
+            s.save = false
+            let now = s.settings()
+            known = print_settings(now)
+            let why = write_settings(now)
+            if !why.is_empty() { s.say(why, true) }
+        } else if s.mono > looked + 1_000_000_000 {
+            looked = s.mono
+            let now = read_settings()
+            let text = print_settings(now)
+            if text != known { known = move text; s.adopt(move now); r.invalidate(ui.app.MAIN); r.wake_now() }
+        }
         flush(engine, mut s, r.window_handle(ui.app.MAIN))
         // This comes after the last drawing, so without a nudge it would show with the next tick.
         if tend_tty(mut tty, mut s, env) { r.invalidate(ui.app.MAIN); r.wake_now() }
@@ -68,7 +84,7 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
                     .Palette => c.focus(app.child("root").child("pal").child("at").child("card").child("query"))
                     .Entry => c.focus(app.child("root").child("ask").child("at").child("card").child("c").child("r").child("entry"))
                     .Dock => if s.dock < s.docks.len() {
-                        c.focus(app.child("root").child("main").child("right").child("dock").child("body").index(s.docks[s.dock].id).child(if s.docks[s.dock].kind is .Edit { "edit" } else { "term" }))
+                        c.focus(app.child("root").child("main").child("right").child("dock").child("panes").child("body").index(s.docks[s.dock].id).child(if s.docks[s.dock].kind is .Edit { "edit" } else { "term" }))
                     }
                 }
                 s.focus = .Keep
@@ -151,11 +167,6 @@ priv fn flush(e: Engine, mut s: App, window: u64) needs { ui.WindowHost, ui.desk
     if !s.open_url.is_empty() { let url = std.mem.take(mut s.open_url); ui.desktop.open_url(url) catch { _ => s.say("Couldn't open $url", true) } }
     if s.want_paste { s.want_paste = false; if ui.engine.host_clipboard_read(window) is .Some(t) { s.update(.Dock(.Pasted(t))) } }
     if !s.save_name.is_empty() { save_text(mut s) }
-    if s.save {
-        s.save = false
-        let why = write_settings(s.settings())
-        if !why.is_empty() { s.say(why, true) }
-    }
     for c in mut s.out { e.send(std.mem.replace(mut c, .Quit)) }
     s.out.clear()
     if !s.clip.is_empty() { let _ = ui.WindowHost.clipboard_write(window, s.clip); s.clip = "" }

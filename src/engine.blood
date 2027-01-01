@@ -31,6 +31,8 @@ pub enum Cmd {
     Helm { id: u64, args: Vec<str>, input: str, shape: Shape }
     /// Looks for clusters in one of `CLOUDS`.
     Clouds { id: u64, cloud: str }
+    /// Starts this app once more.
+    NewWindow { id: u64, at: Target }
     Quit
 }
 
@@ -290,6 +292,7 @@ priv fn engine_main(move seat: Seat)
                 .Forward { id, ns, res, port, local } => st.tunnels.push(Tunnel { id, ns, res, port, local })
                 .Unforward { id } => end_tunnel(mut st, id)
                 .Cert { id, pem } => start_job(mut jobs, id, "", tool_cmd(st.env, "openssl", ["x509", "-noout", "-text"]), pem, .Text, out)
+                .NewWindow { id, at } => start_job(mut jobs, id, "", tool_cmd(st.env, "sh", ["-c", AGAIN, "sh", at.name, at.file]), "", .Text, out)
                 .Clouds { id, cloud } => start_job(mut jobs, id, "", tool_cmd(st.env, "sh", ["-c", CLOUD_SH, "sh", cloud]), "", .Text, out)
                 .Stop { id } => {
                     if stream_ix(st, id) is .Some(i) { drop_stream(mut st, i, mut poller) }
@@ -335,6 +338,10 @@ priv fn wait_ns(st: Core, now: u64) -> u64 {
 }
 
 // kubectl ------------------------------------------------------------------------------------------
+
+/// Starts the program that runs this script, on its own. A window of its own process also keeps its
+/// own lock on changes.
+const AGAIN: str = r#"nohup "$(ps -o comm= -p $PPID)" "$@" > /dev/null 2>&1 < /dev/null &"#
 
 /// `env` finds the program on the PATH given to the child, not on the app's own.
 priv fn tool_cmd(env: Vec<str>, name: str, args: [str]) -> std.sys.Command {

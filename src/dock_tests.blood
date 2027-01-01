@@ -62,3 +62,24 @@ test "templates keep a container's own command last" {
     assert a[a.len() - 3] == "--" && a[a.len() - 1] == "hello" && a.contains("--schedule=0 * * * *") && a.contains("--namespace=shop")
     assert !create_args(12, "shop").contains("--namespace=shop")
 }
+
+test "two tabs share the dock, and the one that is used takes the keyboard" {
+    let s = ready()
+    s.unlocked = true
+    for t in ["one", "two", "three"] { s.open_term(t, ["true"]) }
+    s.update(.Dock(.Split))
+    let (a, b, c) = (s.docks[0].id, s.docks[1].id, s.docks[2].id)
+    assert s.split == [b, c] && s.dock == 2
+    let all = s.panes()
+    assert all.len() == 2 && all[0].1 + all[1].1 == s.w - s.left_w()
+    // Scrolling the other half leaves the active one alone; using it doesn't.
+    s.update(.DockAt(b, .Wheel(5.0)))
+    assert s.dock == 2
+    s.update(.DockAt(b, .Term(.Focus(true))))
+    assert s.dock == 1
+    // A third tab goes into the active half.
+    s.update(.Dock(.Pick(0)))
+    assert s.split == [a, c] && s.dock == 0
+    s.update(.Dock(.Close(0)))
+    assert s.split.len() == 0 && s.docks[s.dock].id == c
+}

@@ -16,9 +16,9 @@ pub struct Kind {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Section { Workloads, Config, Network, Storage, Cluster, Access, Helm, GitOps, Autoscaling, Custom, More }
+pub enum Section { Workloads, Config, Network, Storage, Cluster, Access, Helm, GitOps, Autoscaling, Security, Custom, More }
 
-pub const SECTIONS: [Section; 11] = [.Cluster, .Workloads, .Config, .Network, .Storage, .Helm, .GitOps, .Autoscaling, .Access, .Custom, .More]
+pub const SECTIONS: [Section; 12] = [.Cluster, .Workloads, .Config, .Network, .Storage, .Helm, .GitOps, .Autoscaling, .Security, .Access, .Custom, .More]
 
 pub fn Section.label(s: Section) -> str {
     match s {
@@ -31,6 +31,7 @@ pub fn Section.label(s: Section) -> str {
         .Helm => "Helm"
         .GitOps => "GitOps"
         .Autoscaling => "Autoscaling"
+        .Security => "Security"
         .Custom => "Custom resources"
         .More => "More from Kubernetes"
     }
@@ -89,6 +90,7 @@ pub fn section_of(group: str) -> Section {
     if group == "argoproj.io" || group.ends_with(".fluxcd.io") { return .GitOps }
     if group.ends_with("keda.sh") || group.starts_with("karpenter.") || group.starts_with("autoscaling.") { return .Autoscaling }
     if group == "external-secrets.io" { return .Config }
+    if group == TRIVY { return .Security }
     if group == "gateway.networking.k8s.io" { return .Network }
     .Custom
 }
@@ -122,6 +124,7 @@ pub fn Kind.icon(k: Kind) -> str {
         "secrets" => "key"
         "horizontalpodautoscalers" => "arrow.up.left.and.arrow.down.right"
         "poddisruptionbudgets" => "shield"
+        "vulnerabilityreports" => "ladybug"
         "resourcequotas" => "gauge"
         "limitranges" => "ruler"
         "services" => "point.3.connected.trianglepath.dotted"

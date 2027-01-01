@@ -57,6 +57,8 @@ pub struct Dock {
 
     ed: Editor = Editor {}
     save: Save = .Replace
+    /// Shows what was changed, in `text`, instead of the editor.
+    diffing: bool = false
 }
 
 pub enum DockMsg {
@@ -81,6 +83,8 @@ pub enum DockMsg {
     CopyText
     Save
     NewTerm
+    Split
+    Changes
 }
 
 // Geometry -----------------------------------------------------------------------------------------
@@ -94,17 +98,49 @@ pub fn App.dock_h(s: App) -> f32 {
 }
 priv fn App.dock_w(s: App) -> f32 { std.num.max(s.w - s.left_w(), 200.0) }
 fn App.log_h(s: App) -> f32 { std.num.max(s.dock_h() - DOCK_BAR - DOCK_TOOLS, 0.0) }
-fn App.log_across(s: App) -> u64 { std.num.max(((s.dock_w() - 32.0) / s.text_cell()).to_u64(), 20) }
+fn App.log_across(s: App, w: f32) -> u64 { std.num.max(((w - 32.0) / s.text_cell()).to_u64(), 20) }
+
+/// The tabs that show, from left to right, each with its width.
+pub fn App.panes(s: App) -> Vec<(u64, f32)> {
+    let all = s.dock_w()
+    if s.split.len() == 2 {
+        let a = s.docks.find_index({ d => d.id == s.split[0] })
+        let b = s.docks.find_index({ d => d.id == s.split[1] })
+        let left = clamp(s.size("split", all / 2.0), 220.0, all - 220.0)
+        if a is .Some(a) { if b is .Some(b) { return [(a, left), (b, all - left)] } }
+    }
+    [(s.dock, all)]
+}
+/// The width tab `i` has, or would get when opened now.
+fn App.tab_w(s: App, i: u64) -> f32 {
+    let out = s.dock_w()
+    for p in s.panes() { if p.0 == i { return p.1 }; if p.0 == s.dock { out = p.1 } }
+    out
+}
+
+/// Brings tab `n` to the front: into the active half when the dock is split.
+fn App.front(mut s: App, n: u64) {
+    let id = s.docks[n].id
+    if s.split.len() == 2 && s.split.find_index({ x => x == id }) is .None && s.dock < s.docks.len() {
+        let old = s.docks[s.dock].id
+        for i in 0..2 { if s.split[i] == old { s.split[i] = id } }
+    }
+    s.dock = n
+    s.dock_folded = false
+    s.focus = if s.docks[n].kind is .Log { .Clear } else { .Dock }
+    s.dock_fit()
+}
 /// Width of a character in logs, documents and editors.
 pub fn App.text_cell(s: App) -> f32 { s.cell_w * TEXT_PT / TERM_PT }
 
 /// Fits every tab to the dock after either changed size.
 fn App.dock_fit(mut s: App) {
-    let across = s.log_across()
     let h = s.log_h()
     for i in 0..s.docks.len() {
-        if s.docks[i].pane is .Some(_) { s.dock_term(i, .Resize { width_pt: s.dock_w() - 12.0, height_pt: std.num.max(s.dock_h() - DOCK_BAR - 6.0, 40.0) }) }
-        if s.docks[i].kind is .Log {
+        let w = s.tab_w(i)
+        let across = s.log_across(w)
+        if s.docks[i].pane is .Some(_) { s.dock_term(i, .Resize { width_pt: w - 12.0, height_pt: std.num.max(s.dock_h() - DOCK_BAR - 6.0, 40.0) }) }
+        if s.docks[i].kind is .Log || s.docks[i].diffing {
             if s.docks[i].text.across != across { s.docks[i].text.across = across; s.docks[i].text.rewrap() }
             s.docks[i].text.settle(h)
         }
@@ -119,22 +155,23 @@ fn Text.settle(mut t: Text, h: f32) { t.y = if t.follow { t.most(h) } else { std
 
 fn App.dock_add(mut s: App, move d: Dock) {
     s.docks.push(move d)
-    s.dock = s.docks.len() - 1
-    s.dock_folded = false
-    s.focus = if s.docks[s.dock].kind is .Log { .Clear } else { .Dock }
-    s.dock_fit()
+    s.front(s.docks.len() - 1)
 }
 
 fn App.dock_close(mut s: App, i: u64) {
     if i >= s.docks.len() { return }
     for f in s.docks[i].feeds { s.out.push(.Stop { id: f.id }) }
     if s.docks[i].busy != 0 { s.out.push(.Stop { id: s.docks[i].busy }) }
+    let id = s.docks[i].id
+    // The other half stays, and takes the whole width.
+    let stays = if s.split.len() == 2 && s.split[0] == id { s.split[1] } else if s.split.len() == 2 && s.split[1] == id { s.split[0] } else { 0 }
     // The main loop ends the terminal of a tab that is gone.
     let _ = s.docks.remove(i) catch { NotFound {} => return }
     if s.dock > i || s.dock >= s.docks.len() { s.dock = if s.dock > 0 { s.dock - 1 } else { 0 } }
+    if stays != 0 { s.split.clear(); if s.docks.find_index({ d => d.id == stays }) is .Some(n) { s.dock = n } }
     if s.docks.len() == 0 { s.dock_full = false }
     s.focus = .Clear
-    s.clamp_y()
+    s.dock_fit()
 }
 
 /// Runs a command in a new terminal tab.
@@ -142,7 +179,7 @@ pub fn App.open_term(mut s: App, title: str, move args: Vec<str>) {
     // Guards every terminal in one place: a program in one can change the cluster.
     if !s.unlocked { s.say("Changes are locked", true); return }
     let id = s.id()
-    let pane = new_pane(s.cell_w, s.cell_h, s.dock_w() - 12.0, std.num.max(s.size("dock", 300.0) - DOCK_BAR - 6.0, 40.0))
+    let pane = new_pane(s.cell_w, s.cell_h, s.tab_w(s.dock) - 12.0, std.num.max(s.size("dock", 300.0) - DOCK_BAR - 6.0, 40.0))
     s.dock_add(Dock { id, kind: .Term, title: title.clone(), start: move args, pane: .Some(pane) })
 }
 
@@ -196,7 +233,7 @@ pub fn App.open_logs(mut s: App, k: Kind, ns: str, name: str, container: str) {
     s.out.push(.Get { id: busy, path: k.path(ns, name), accept: "application/json" })
     s.dock_add(Dock {
         id, kind: .Log, title: name.clone(), ns: ns.clone(), busy, seek: if k.resource == "pods" { .Pods } else { .Object }, only: container.clone()
-        text: Text { follow: true, across: s.log_across() }
+        text: Text { follow: true, across: s.log_across(s.tab_w(s.dock)) }
     })
 }
 
@@ -417,7 +454,23 @@ fn App.dock_do(mut s: App, move m: DockMsg) {
     let h = s.log_h()
     match move m {
         .NewTerm => ()
-        .Pick(n) => if n < s.docks.len() { s.dock = n; s.dock_folded = false; s.focus = if s.docks[n].kind is .Log { .Clear } else { .Dock }; s.dock_fit() }
+        .Pick(n) => if n < s.docks.len() { s.front(n) }
+        .Split => {
+            if s.split.len() > 0 { s.split.clear() }
+            else if s.docks.len() < 2 { s.say("Open a second tab first, such as a log or a terminal", false) }
+            else {
+                let a = if i + 1 < s.docks.len() { i } else { i - 1 }
+                s.split = [s.docks[a].id, s.docks[a + 1].id]
+                s.dock_folded = false
+            }
+            s.dock_fit()
+        }
+        .Changes => if s.docks[i].kind is .Edit {
+            s.docks[i].diffing = !s.docks[i].diffing
+            s.docks[i].text = Text { lines: diff(s.docks[i].ed.was, s.docks[i].ed.text()), across: s.log_across(s.tab_w(i)) }
+            s.docks[i].text.rewrap()
+            if !s.docks[i].diffing { s.focus = .Dock }
+        }
         .Close(n) => s.dock_close(n)
         .Fold => { s.dock_folded = !s.dock_folded; s.dock_fit() }
         .Grow => { s.dock_full = !s.dock_full; s.dock_folded = false; s.dock_fit() }
@@ -430,7 +483,7 @@ fn App.dock_do(mut s: App, move m: DockMsg) {
             .Edit => { s.docks[i].ed.apply(.Type(t.clone())); s.docks[i].ed.follow(h) }
             .Log => ()
         }
-        .Wheel(dy) => if s.docks[i].kind is .Edit { s.docks[i].ed.scroll(dy, h) } else {
+        .Wheel(dy) => if s.docks[i].kind is .Edit && !s.docks[i].diffing { s.docks[i].ed.scroll(dy, h) } else {
             let most = s.docks[i].text.most(h)
             s.docks[i].text.y = clamp(s.docks[i].text.y + dy, 0.0, most)
             s.docks[i].text.follow = s.docks[i].text.y >= most - 1.0
@@ -440,7 +493,7 @@ fn App.dock_do(mut s: App, move m: DockMsg) {
         .Previous => { s.docks[i].previous = !s.docks[i].previous; s.feed(i) }
         .Only(c) => { s.docks[i].only = move c; s.feed(i) }
         .SaveLog => { s.save_name = "${s.docks[i].title}.log"; s.save_text = std.text.join(s.docks[i].text.lines, "\n") }
-        .Edit(e) => { if s.docks[i].busy == 0 { s.docks[i].ed.apply(move e); s.docks[i].ed.follow(h) } }
+        .Edit(e) => { s.docks[i].diffing = false; if s.docks[i].busy == 0 { s.docks[i].ed.apply(move e); s.docks[i].ed.follow(h) } }
         .Cut => { s.clip = s.docks[i].ed.selected(); if !s.clip.is_empty() { s.docks[i].ed.apply(.Del) } }
         .CopyText => s.clip = if s.docks[i].kind is .Edit { s.docks[i].ed.selected() } else { std.text.join(s.docks[i].text.lines, "\n") }
         .Save => if s.docks[i].kind is .Edit && s.docks[i].busy == 0 {

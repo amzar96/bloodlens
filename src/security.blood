@@ -1,0 +1,118 @@
+/// Reads what the Trivy Operator found in the cluster: known vulnerabilities of images, risky
+/// settings and secrets left in images. The operator scans; this only shows its reports.
+namespace bloodlens
+
+pub const TRIVY: str = "aquasecurity.github.io"
+priv const LEVELS: [(str, str); 5] = [("CRITICAL", "Critical"), ("HIGH", "High"), ("MEDIUM", "Medium"), ("LOW", "Low"), ("UNKNOWN", "Unknown")]
+/// Findings of one level that the details panel lists. The file has them all.
+const FINDINGS_MAX: u64 = 100
+
+pub struct Finding { level: str, id: str, what: str, installed: str = "", fixed: str = "", title: str = "", link: str = "" }
+
+/// How bad a count in a report's column is.
+pub fn level_tone(column: str, cell: str) -> Tone {
+    if cell.is_empty() || cell == "0" { return .None }
+    match column { "Critical" | "Fail" => .Bad, "High" => .Busy, _ => .None }
+}
+
+pub fn findings(root: std.json.DocNode) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let .Some(r) = root.get("report") else { return out }
+    if r.get("vulnerabilities") is .Some(l) { let it = l.elems(); while it.next(l) is .Some(x) {
+        out.push(Finding { level: node_str(x, "severity"), id: node_str(x, "vulnerabilityID"), what: node_str(x, "resource"), installed: node_str(x, "installedVersion"), fixed: node_str(x, "fixedVersion"), title: node_str(x, "title"), link: node_str(x, "primaryLink") })
+    } }
+    if r.get("checks") is .Some(l) { let it = l.elems(); while it.next(l) is .Some(x) {
+        if x.get("success") is .Some(ok) { if ok.encode() == "true" { continue } }
+        let why = node_str(x, "title")
+        if x.get("messages") is .Some(ms) { let mi = ms.elems(); while mi.next(ms) is .Some(m) { if m.as_str() is .Some(t) { if !t.is_empty() { why = "$why. $t" } } } }
+        out.push(Finding { level: node_str(x, "severity"), id: node_str(x, "checkID"), what: "", title: why })
+    } }
+    if r.get("secrets") is .Some(l) { let it = l.elems(); while it.next(l) is .Some(x) {
+        out.push(Finding { level: node_str(x, "severity"), id: node_str(x, "ruleID"), what: node_str(x, "target"), title: node_str(x, "title") })
+    } }
+    out
+}
+
+/// The findings as parts of the details panel, the worst first.
+fn report_parts(root: std.json.DocNode, mut out: Details) {
+    let all = findings(root)
+    if root.get("report") is .Some(r) { if r.get("summary") is .Some(_) { if all.len() == 0 { out.parts.push(Part { title: "Findings", facts: [Fact { key: "Result", value: "Nothing found", tone: .Ok }] }) } } }
+    for (code, name) in LEVELS {
+        let p = Part { title: name.clone() }
+        let n: u64 = 0
+        for f in all {
+            if f.level != code { continue }
+            n += 1
+            if n > FINDINGS_MAX { continue }
+            let text: Vec<str> = []
+            if !f.what.is_empty() { text.push("${f.what} ${f.installed}".trim().clone()) }
+            if !f.installed.is_empty() { text.push(if f.fixed.is_empty() { "no fix yet" } else { "fixed in ${f.fixed}" }) }
+            if !f.title.is_empty() { text.push(f.title.clone()) }
+            p.facts.push(Fact { key: f.id.clone(), value: clean_line(std.text.join(text, ", ")), tone: level_tone(name, "1"), act: if f.link.starts_with("https://") { .Some(.Browse(f.link.clone())) } else { .None } })
+        }
+        if n == 0 { continue }
+        p.title = "$name: $n"
+        if n > FINDINGS_MAX { p.facts.push(Fact { key: "", value: "and ${n - FINDINGS_MAX} more. Save the list as a file to see them all." }) }
+        out.parts.push(move p)
+    }
+}
+
+/// One cell of a CSV file. A spreadsheet would run a cell that starts like a formula, and these
+/// texts come from the cluster, so such a cell gets a quote mark in front.
+fn csv_cell(t: str) -> str {
+    let out = clean_line(t).replace("\"", "\"\"")
+    let risky = ["=", "+", "-", "@"].find_index({ c => out.starts_with(c) }) is .Some(_)
+    "\"${if risky { "'" } else { "" }}$out\""
+}
+
+/// Every finding of a list of reports, one line each.
+pub fn findings_csv(body: str) -> str fails { std.json.Bad } {
+    let out = "Severity,Finding,Package,Installed,Fixed in,Title,Link,Namespace,Kind,Name,Container,Image\n"
+    let doc = std.json.Doc.parse_bytes(body)?
+    let .Some(items) = doc.root().get("items") else { return out }
+    let it = items.elems()
+    while it.next(items) is .Some(x) {
+        let meta = x.get("metadata") ?? x
+        let labels = meta.get("labels") ?? meta
+        let image = ""
+        if x.get("report") is .Some(r) { if r.get("artifact") is .Some(a) { image = "${node_str(a, "repository")}:${node_str(a, "tag")}" } }
+        let tail: Vec<str> = [csv_cell(node_str(meta, "namespace"))]
+        for l in ["kind", "name"] { tail.push(csv_cell(node_str(labels, "trivy-operator.resource.$l"))) }
+        tail.push(csv_cell(node_str(labels, "trivy-operator.container.name")))
+        tail.push(csv_cell(image))
+        for f in findings(x) {
+            let row: Vec<str> = []
+            for c in [f.level.clone(), f.id.clone(), f.what.clone(), f.installed.clone(), f.fixed.clone(), f.title.clone(), f.link.clone()] { row.push(csv_cell(c)) }
+            for c in tail { row.push(c.clone()) }
+            out.push(std.text.join(row, ",")); out.push("\n")
+        }
+    }
+    out
+}
+
+/// Opens the vulnerability reports, or says what they need.
+fn App.open_security(mut s: App) {
+    if s.kinds.find_index({ k => k.group == TRIVY && k.resource == "vulnerabilityreports" }) is .Some(i) { s.update(.Kind(i)); return }
+    s.pal = .Closed
+    s.say("The Trivy Operator does the scanning, and it isn't in this cluster. Press ⌘K to add the chart repository \"aqua https://aquasecurity.github.io/helm-charts/\", then install the chart trivy-operator.", true)
+}
+
+fn App.ask_csv(mut s: App) {
+    if s.csv_id != 0 || s.kinds.len() == 0 { return }
+    let k = s.current_kind()
+    s.pal = .Closed
+    s.csv_id = s.id()
+    let args: Vec<str> = ["get", "${k.resource}.${k.group}", "-o", "json"]
+    if k.namespaced { args.push(if s.ns.is_empty() { "--all-namespaces" } else { "--namespace=${s.ns}" }) }
+    s.say("Reading every report...", false)
+    s.out.push(.Run { id: s.csv_id, args, input: "" })
+}
+
+/// True when `id` was the list that `ask_csv` asked for.
+fn App.csv_ran(mut s: App, id: u64, ok: bool, out: str) -> bool {
+    if id != s.csv_id { return false }
+    s.csv_id = 0
+    if !ok { s.say(short(out), true); return true }
+    try { s.save_text = findings_csv(out)?; s.save_name = "findings.csv"; s.toast_until = 1 } catch { std.json.Bad { .. } => s.say("kubectl printed a list this app can't read", true) }
+    true
+}

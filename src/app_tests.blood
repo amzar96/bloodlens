@@ -280,3 +280,11 @@ test "a cloud search adds the file it wrote and says which accounts need a sign-
     assert s.cloud_note.contains("aws sso login") && s.cloud_note.contains("once more: prod\nops: Access denied")
     assert s.toast == "Found 2 clusters in the cloud"
 }
+
+test "one window takes over what another one saved" {
+    let s = App {}
+    s.restore(Settings { files: ["/a", "/b"], stars: ["pods."] })
+    s.adopt(Settings { files: ["/b", "/c"], pins: [at("x")], sizes: [("side", 300.0)] })
+    assert s.sources.len() == 3 && s.sources[1].path == "/b" && s.sources[2].path == "/c"
+    assert s.stars.len() == 0 && s.pinned(at("x")) && s.side_w() == 300.0
+}

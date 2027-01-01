@@ -19,6 +19,8 @@ pub struct Editor {
     want: u64 = 0
     y: f32 = 0.0
     dirty: bool = false
+    /// The text it began with.
+    was: str = ""
     // ponytail: each step holds the whole text, fine for a manifest; keep only the changed lines if anyone edits megabytes.
     undo: Vec<Snap> = []
     redo: Vec<Snap> = []
@@ -44,6 +46,8 @@ pub enum Edit {
     All
     Undo
     Redo
+    /// Back to the text it began with. Undo brings the changes back.
+    Revert
 }
 
 fn is_before(a: Spot, b: Spot) -> bool { a.line < b.line || (a.line == b.line && a.at < b.at) }
@@ -51,6 +55,7 @@ fn is_before(a: Spot, b: Spot) -> bool { a.line < b.line || (a.line == b.line &&
 pub fn Editor.of(text: str) -> Editor {
     let e = Editor {}
     e.fill(text)
+    e.was = e.text()
     e
 }
 
@@ -227,6 +232,7 @@ pub fn Editor.apply(mut e: Editor, move what: Edit) {
             e.redo.push(Snap { text: e.text(), caret: e.caret })
             e.fill(s.text); e.caret = s.caret; e.from = .None
         }
+        .Revert => { e.keep(); let was = e.was.clone(); e.fill(was); e.caret = Spot { line: 0, at: 0 }; e.from = .None; e.dirty = false }
         .Redo => {
             let s = try { e.redo.pop()? } catch { NotFound {} => return }
             e.undo.push(Snap { text: e.text(), caret: e.caret })
@@ -250,4 +256,54 @@ pub fn Editor.follow(mut e: Editor, h: f32) {
 }
 pub fn Editor.scroll(mut e: Editor, dy: f32, h: f32) {
     e.y = std.num.max(0.0, std.num.min(e.y + dy, std.num.max(e.lines.len().to_f32() * LINE_H + 8.0 - h, 0.0)))
+}
+
+/// Unchanged lines shown around a change.
+const NEAR: u64 = 3
+
+/// What changed from `a` to `b`, one line each: `- ` gone, `+ ` new, two spaces for a line nearby.
+pub fn diff(a: str, b: str) -> Vec<str> {
+    let x = a.split("\n")
+    let y = b.split("\n")
+    let head: u64 = 0
+    while head < x.len() && head < y.len() && x[head] == y[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < x.len() - head && tail < y.len() - head && x[x.len() - 1 - tail] == y[y.len() - 1 - tail] { tail += 1 }
+    let n = x.len() - head - tail
+    let m = y.len() - head - tail
+    let all: Vec<str> = []
+    for i in 0..head { all.push("  ${x[i]}") }
+    // ponytail: a table of n by m lines; past 4 million cells the whole middle counts as replaced.
+    if (n + 1) * (m + 1) > 4_000_000 {
+        for i in 0..n { all.push("- ${x[head + i]}") }
+        for j in 0..m { all.push("+ ${y[head + j]}") }
+    } else {
+        // `same` holds the most lines that both can keep from `i` and `j` on.
+        let same: Vec<u32> = []
+        for _ in 0..(n + 1) * (m + 1) { same.push(0) }
+        for back in 0..n {
+            let i = n - 1 - back
+            for side in 0..m {
+                let j = m - 1 - side
+                same[i * (m + 1) + j] = if x[head + i] == y[head + j] { same[(i + 1) * (m + 1) + j + 1] + 1 } else { std.num.max(same[(i + 1) * (m + 1) + j], same[i * (m + 1) + j + 1]) }
+            }
+        }
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < n || j < m {
+            if i < n && j < m && x[head + i] == y[head + j] { all.push("  ${x[head + i]}"); i += 1; j += 1 }
+            else if j >= m || (i < n && same[(i + 1) * (m + 1) + j] >= same[i * (m + 1) + j + 1]) { all.push("- ${x[head + i]}"); i += 1 }
+            else { all.push("+ ${y[head + j]}"); j += 1 }
+        }
+    }
+    for i in 0..tail { all.push("  ${x[x.len() - tail + i]}") }
+    // Keep what is near a change.
+    let out: Vec<str> = []
+    let skipped = false
+    for i in 0..all.len() {
+        let near = false
+        for k in (if i > NEAR { i - NEAR } else { 0 })..std.num.min(i + NEAR + 1, all.len()) { if !all[k].starts_with("  ") { near = true } }
+        if near { out.push(all[i].clone()); skipped = false } else if !skipped { out.push("  ..."); skipped = true }
+    }
+    out
 }

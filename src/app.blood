@@ -90,6 +90,14 @@ pub enum Msg {
     /// Opens the log of one container of the selected pod.
     LogOf(str)
     Dock(DockMsg)
+    /// The same for the other half of a split, by the id of its tab.
+    DockAt(u64, DockMsg)
+    /// Goes to the vulnerability reports.
+    Security
+    /// Saves every finding of the reports on screen as a file.
+    Findings
+    /// Another window on this cluster, which starts locked.
+    NewWindow
     /// Puts a kind among the favorites, or takes it out.
     Star(u64)
     /// Goes to another object.
@@ -232,7 +240,7 @@ pub struct App {
     kinds: Vec<Kind> = []
     kind: u64 = 0
     /// Closed sidebar sections, one per `SECTIONS`.
-    folded: [bool; 11] = [false, false, false, false, true, false, false, false, true, true, true]
+    folded: [bool; 12] = [false, false, false, false, true, false, false, false, false, true, true, true]
     /// The overview shows instead of a table.
     over: bool = false
     gauges: Vec<Gauge> = []
@@ -312,6 +320,7 @@ pub struct App {
     man_id: u64 = 0
     repo_id: u64 = 0
     want_chart: str = ""
+    csv_id: u64 = 0
     want_version: str = ""
     want_rev: str = ""
 
@@ -339,6 +348,8 @@ pub struct App {
     /// The tab in front.
     dock: u64 = 0
     dock_held: f32 = 0.0
+    /// The ids of the two tabs side by side, or empty for one at a time.
+    split: Vec<u64> = []
     dock_folded: bool = false
     dock_full: bool = false
 
@@ -415,6 +426,19 @@ pub fn App.restore(mut s: App, move kept: Settings) {
     for z in kept.sizes { let _ = s.sizes.insert(z.0.clone(), z.1) }
     for f in kept.files { s.sources.push(Source { path: f.clone() }) }
     for i in 0..s.sources.len() { s.read_source(i) }
+}
+
+/// Takes over what another window saved.
+pub fn App.adopt(mut s: App, move kept: Settings) {
+    let gone: Vec<str> = []
+    for f in s.sources { if !f.path.is_empty() && f.path != s.at.file && kept.files.find_index({ x => x == f.path }) is .None { gone.push(f.path.clone()) } }
+    for p in gone { s.sources.retain({ f => f.path != p }); s.only = .None }
+    for f in kept.files { if s.sources.find_index({ x => x.path == f }) is .None { s.sources.push(Source { path: f.clone() }); s.read_source(s.sources.len() - 1) } }
+    s.pins = kept.pins.clone()
+    s.stars = kept.stars.clone()
+    s.sizes = Map.new()
+    for z in kept.sizes { let _ = s.sizes.insert(z.0.clone(), z.1) }
+    s.update(.Sized(s.w, s.h))
 }
 
 pub fn App.settings(s: App) -> Settings {
@@ -643,6 +667,18 @@ priv fn App.fill_charts(mut s: App) {
 
 // Port forwards ------------------------------------------------------------------------------------
 
+/// Whether the table on screen lists reports with findings.
+pub fn App.has_findings(s: App) -> bool { !s.over && s.kinds.len() > 0 && s.kinds[s.kind].group == TRIVY && (s.cols.find_index({ c => c.name == "Critical" }) is .Some(_)) }
+
+/// The operator marks the counts as the least important columns. Here they get room first.
+priv fn App.worst_first(mut s: App) {
+    for c in 0..s.cols.len() {
+        if ["Critical", "High", "Medium", "Low", "Fail", "Pass"].find_index({ x => x == s.cols[c].name }) is .Some(_) { s.cols[c].wide = false }
+        if ["Repository", "Tag", "Scanner", "Age"].find_index({ x => x == s.cols[c].name }) is .Some(_) { s.cols[c].wide = true }
+        if s.sort is .None && (s.cols[c].name == "Critical" || s.cols[c].name == "Fail") { s.sort = .Some(c); s.desc = true }
+    }
+}
+
 /// Fills the table with the open ports, when that is the page.
 priv fn App.list_forwards(mut s: App) {
     if s.over || s.kinds.len() == 0 || s.kinds[s.kind].group != "local" { return }
@@ -810,6 +846,12 @@ priv fn App.watch_kin(mut s: App) {
         if k.resource == "deployments" { want.push(("Revisions", "ReplicaSet", "/apis/apps/v1/namespaces/${url_escape(ns)}/replicasets$sel", s.sel.clone())) }
     }
     if k.group.is_empty() && k.resource == "nodes" { want.push(("Pods", "Pod", "/api/v1/pods?fieldSelector=${url_escape("spec.nodeName=${s.rows[i].name}")}", "")) }
+    // The Trivy Operator labels each report with what it scanned. That is a pod's owner, if it has one.
+    let scanned = s.rows[i].name.clone()
+    if k.resource == "pods" { for p in s.details.parts { if p.title == "Points to" { for f in p.facts { if f.act is .Some(.Jump(r)) { if ["ReplicaSet", "StatefulSet", "DaemonSet", "Job"].find_index({ x => x == r.kind }) is .Some(_) { scanned = r.name.clone() } } } } } }
+    if k.has_pods() && k.resource != "services" && k.resource != "nodes" { for t in s.kinds {
+        if t.group == TRIVY && (t.resource == "vulnerabilityreports" || t.resource == "configauditreports") { want.push((plural(t.kind), t.kind.clone(), "${t.path(ns, "")}?labelSelector=${url_escape("trivy-operator.resource.name=$scanned")}", "")) }
+    } }
     if k.resource == "cronjobs" { want.push(("Jobs", "Job", "/apis/batch/v1/namespaces/${url_escape(ns)}/jobs", s.sel.clone())) }
     for w in want {
         let id = s.id()
@@ -905,7 +947,11 @@ pub fn App.apply(mut s: App, move ev: Ev) {
                     // A changed release has a new history.
                     if s.open && s.tab is .Overview && s.rows.len() > 0 { s.ask_helm() }
                 }
-                if first { s.cols = page.cols.clone(); s.add_use_cols(); s.fresh.clear(); s.relisting = s.rows.len() > 0 }
+                if first {
+                    s.cols = page.cols.clone(); s.add_use_cols()
+                    if s.kinds[s.kind].group == TRIVY { s.worst_first() }
+                    s.fresh.clear(); s.relisting = s.rows.len() > 0
+                }
                 s.left = page.remaining
                 if s.relisting {
                     // After an outage: keep showing the old rows instead of flashing an empty table.
@@ -1006,7 +1052,7 @@ pub fn App.apply(mut s: App, move ev: Ev) {
             s.list_forwards()
         }
         .Ran { id, ok, out } => if id == s.cert_id { if ok { s.cert = parse_cert(out) } }
-            else if s.helm_text(id, ok, out) || s.cloud_ran(id, ok, out) { () }
+            else if s.helm_text(id, ok, out) || s.cloud_ran(id, ok, out) || s.csv_ran(id, ok, out) { () }
             else if id == s.repo_id && ok && !s.over && s.kinds[s.kind].resource == "charts" { s.say(short(out), false); s.load() }
             else if !s.dock_ran(id, ok, out) { s.say(short(out), !ok) }
     }
@@ -1083,6 +1129,14 @@ priv fn App.find(mut s: App) {
             all.push(Hit { label: Deed.Terminal.label(), hint: "⌘T", act: .Ask(.Terminal) })
             for d in [Deed.AddRepo, Deed.UpdateRepos] { all.push(Hit { label: d.label(), hint: "Helm", act: .Ask(d) }) }
             for i in 0..CREATE.len() { all.push(Hit { label: Deed.Create(i).label(), hint: "New", act: .Ask(.Create(i)) }) }
+            all.push(Hit { label: "Vulnerabilities in this cluster", hint: "Security", act: .Security })
+            if s.has_findings() { all.push(Hit { label: "Save every finding as a CSV file", hint: "Security", act: .Findings }) }
+            if s.docks.len() > 0 { if s.docks[s.dock].kind is .Edit && s.docks[s.dock].ed.dirty {
+                all.push(Hit { label: "Show what you changed in the editor", hint: "Editor", act: .Dock(.Changes) })
+                all.push(Hit { label: "Revert the editor", hint: "Editor", act: .Dock(.Edit(.Revert)) })
+            } }
+            all.push(Hit { label: "New window", hint: "⇧⌘N", act: .NewWindow })
+            if s.docks.len() > 1 { all.push(Hit { label: if s.split.len() > 0 { "Show one tab" } else { "Show two tabs side by side" }, hint: "⌘D", act: .Dock(.Split) }) }
             all.push(Hit { label: "Switch cluster", hint: "⌘O", act: .OpenPal(.Contexts) })
             all.push(Hit { label: if s.unlocked { "Lock changes" } else { "Unlock changes" }, hint: "Security", act: if s.unlocked { .Lock } else { .Ask(.Unlock) } })
         }
@@ -1281,6 +1335,17 @@ pub fn App.update(mut s: App, move msg: Msg) {
         }
         .LogOf(c) => if s.selected() is .Some(i) { let k = s.current_kind(); let (ns, name) = (s.rows[i].ns.clone(), s.rows[i].name.clone()); s.open_logs(k, ns, name, c) }
         .Dock(m) => s.dock_do(move m)
+        .DockAt(id, m) => if s.docks.find_index({ d => d.id == id }) is .Some(i) {
+            // Passing over the other half, or scrolling it, leaves the keyboard where it is.
+            let quiet = m is .Wheel(_) || m is .Term(.PointerMove { .. }) || m is .Term(.Scroll { .. }) || m is .Term(.Focus(false))
+            let was = s.dock
+            s.dock = i
+            s.dock_do(move m)
+            if quiet { s.dock = was }
+        }
+        .Security => s.open_security()
+        .Findings => s.ask_csv()
+        .NewWindow => { s.pal = .Closed; let id = s.id(); s.out.push(.NewWindow { id, at: if s.phase is .Picking { Target {} } else { s.at.clone() } }) }
         .Jump(r) => {
             let .Some(k) = s.kinds.find_index({ k => k.kind == r.kind && !k.is_own() }) else { s.say("This cluster has no list of ${r.kind} objects", true); return }
             if s.kinds[k].namespaced && !s.ns.is_empty() && !r.ns.is_empty() && s.ns != r.ns { s.ns = r.ns.clone() }

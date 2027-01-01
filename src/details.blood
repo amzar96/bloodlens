@@ -37,6 +37,7 @@ pub fn parse_details(body: str, k: Kind, reveal: bool) -> Details {
         if k.resource == "ingresses" { ingress(spec, mut out) }
         if k.resource == "nodes" { node(spec, status, mut out) }
         out.parts.push(move to)
+        if k.group == TRIVY { report_parts(root, mut out) }
         boxes(root, spec, status, k, ns, node_str(meta, "name"), mut out)
         conditions(status, mut out)
         if k.group.is_empty() && (k.resource == "secrets" || k.resource == "configmaps") { data(root, k.resource == "secrets", reveal, mut out) }

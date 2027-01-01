@@ -1,0 +1,25 @@
+namespace bloodlens
+
+const REPORT: str = r#"{"items":[{"metadata":{"namespace":"shop","labels":{"trivy-operator.resource.kind":"ReplicaSet","trivy-operator.resource.name":"web-1","trivy-operator.container.name":"app"}},
+"report":{"artifact":{"repository":"library/nginx","tag":"1"},"summary":{"criticalCount":1},"vulnerabilities":[
+{"vulnerabilityID":"CVE-1","resource":"zlib","installedVersion":"1.0","fixedVersion":"1.1","severity":"LOW","title":"=cmd \"x\"","primaryLink":"https://a/CVE-1"},
+{"vulnerabilityID":"CVE-2","resource":"ssl","installedVersion":"3.0","severity":"CRITICAL","title":"bad","primaryLink":"file:///etc/passwd"}]}}]}"#
+
+test "a report's findings show the worst first and open only web links" {
+    let doc = std.json.Doc.parse_bytes(REPORT)?
+    let .Some(items) = doc.root().get("items") else { assert false; return }
+    let it = items.elems()
+    let .Some(one) = it.next(items) else { assert false; return }
+    let d = Details {}
+    report_parts(one, mut d)
+    assert d.parts.len() == 2 && d.parts[0].title == "Critical: 1" && d.parts[1].title == "Low: 1"
+    assert d.parts[0].facts[0].value == "ssl 3.0, no fix yet, bad" && d.parts[0].facts[0].act is .None
+    assert d.parts[1].facts[0].value.contains("fixed in 1.1") && d.parts[1].facts[0].act is .Some(.Browse(_))
+}
+
+test "a finding can't put a formula into a spreadsheet" {
+    let out = findings_csv(REPORT)?
+    assert out.lines().len() == 3
+    assert out.contains("\"'=cmd \"\"x\"\"\"")
+    assert out.lines()[1].ends_with("\"shop\",\"ReplicaSet\",\"web-1\",\"app\",\"library/nginx:1\"")
+}
