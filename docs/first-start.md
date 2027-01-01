@@ -16,6 +16,9 @@ Do this only if you got Bloodlens from [its releases page](https://github.com/la
 4. Click **Privacy & Security** in the sidebar.
 5. Scroll down to **Security**.
 6. Find the message about Bloodlens, and click **Open Anyway**.
+
+   <img src="first-start-open-anyway.png" width="464" alt="The Security section, with the message that Bloodlens was blocked and the Open Anyway button.">
+
 7. If macOS shows the warning again, click **Open** or **Open Anyway**.
 8. If macOS asks for your login password, enter it.
 
