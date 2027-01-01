@@ -135,22 +135,39 @@ fn keys(s: App, mut v: ui.View<Msg>) {
         if s.docks[s.dock].kind is .Edit { v.key(.Char { ch: 's' }, cmd, .Dock(.Save)) }
     }
     if !(s.ask is .None) || !(s.pal is .Closed) { return }
+    v.key(.Tab, none, .ZoneStep(1))
+    v.key(.Tab, ui.Mods { shift: true }, .ZoneStep(-1))
     v.key(.Char { ch: '/' }, none, .FocusFilter)
-    v.key(.Down, none, .Move(1)); v.key(.Up, none, .Move(-1))
-    v.key(.Char { ch: 'j' }, none, .Move(1)); v.key(.Char { ch: 'k' }, none, .Move(-1))
-    let page = (s.list_h() / ROW_H).to_i64() - 1
-    v.key(.PageDown, none, .Move(page)); v.key(.PageUp, none, .Move(-page))
-    v.key(.Home, none, .Move(-1_000_000)); v.key(.End, none, .Move(1_000_000))
-    v.key(.Enter, none, .Open)
     v.key(.Char { ch: 'o' }, none, .Show(.Overview))
     v.key(.Char { ch: 'y' }, none, .Show(.Yaml))
     v.key(.Char { ch: 'l' }, none, .Logs)
-    v.key(.Space, none, .MarkMove(1))
-    v.key(.Down, ui.Mods { shift: true }, .MarkMove(1)); v.key(.Up, ui.Mods { shift: true }, .MarkMove(-1))
-    v.key(.Char { ch: 'a' }, cmd, .MarkAll)
     v.key(.Char { ch: 's' }, none, .Ask(.Shell))
     v.key(.Char { ch: 'e' }, none, .Ask(.Edit))
     v.key(.Backspace, cmd, .Ask(.Delete))
+    if s.zone is .Side {
+        v.key(.Down, none, .SideMove(1)); v.key(.Up, none, .SideMove(-1))
+        v.key(.Char { ch: 'j' }, none, .SideMove(1)); v.key(.Char { ch: 'k' }, none, .SideMove(-1))
+        v.key(.PageDown, none, .SideMove(10)); v.key(.PageUp, none, .SideMove(-10))
+        v.key(.Home, none, .SideMove(-1_000_000)); v.key(.End, none, .SideMove(1_000_000))
+        v.key(.Enter, none, .SideEnter)
+        v.key(.Left, none, .SideFold(true)); v.key(.Right, none, .SideFold(false))
+    } else if s.zone is .Detail && s.open {
+        v.key(.Down, none, .DetailStep(1)); v.key(.Up, none, .DetailStep(-1))
+        v.key(.Char { ch: 'j' }, none, .DetailStep(1)); v.key(.Char { ch: 'k' }, none, .DetailStep(-1))
+        v.key(.PageDown, none, .DetailPage(1)); v.key(.PageUp, none, .DetailPage(-1))
+        v.key(.Home, none, .DetailScroll(-1_000_000.0)); v.key(.End, none, .DetailScroll(1_000_000.0))
+        v.key(.Left, none, .TabStep(-1)); v.key(.Right, none, .TabStep(1))
+    } else {
+        v.key(.Down, none, .Move(1)); v.key(.Up, none, .Move(-1))
+        v.key(.Char { ch: 'j' }, none, .Move(1)); v.key(.Char { ch: 'k' }, none, .Move(-1))
+        let page = (s.list_h() / ROW_H).to_i64() - 1
+        v.key(.PageDown, none, .Move(page)); v.key(.PageUp, none, .Move(-page))
+        v.key(.Home, none, .Move(-1_000_000)); v.key(.End, none, .Move(1_000_000))
+        v.key(.Enter, none, .Open)
+        v.key(.Space, none, .MarkMove(1))
+        v.key(.Down, ui.Mods { shift: true }, .MarkMove(1)); v.key(.Up, ui.Mods { shift: true }, .MarkMove(-1))
+        v.key(.Char { ch: 'a' }, cmd, .MarkAll)
+    }
 }
 
 // Edges --------------------------------------------------------------------------------------------
@@ -278,15 +295,17 @@ fn chip(s: App, mut v: ui.View<Msg>, key: str, name: str, label: str, strong: bo
     v.describe_label(label)
 }
 
-/// A line of the sidebar.
 /// A kind in the sidebar. A right click makes it a favorite.
-fn entry(s: App, mut v: ui.View<Msg>, i: u64) {
-    nav(s, mut v, s.kinds[i].icon(), plural(s.kinds[i].kind), "", !s.over && i == s.kind, .Kind(i))
+fn entry(s: App, mut v: ui.View<Msg>, i: u64, focus: bool = false) {
+    nav(s, mut v, s.kinds[i].icon(), plural(s.kinds[i].kind), "", !s.over && i == s.kind, .Kind(i), focus)
     v.on_right_click(.Star(i))
 }
 
-fn nav(s: App, mut v: ui.View<Msg>, name: str, label: str, side: str, on: bool, msg: Msg) {
-    let st = v.style(ui.Style { bg: .Some(if on { fill(s) } else { ui.Color.clear() }), hover_bg: .Some(if on { fill(s) } else { tint(s, 0.07) }), radius: 5.0, pad: ui.Insets { left: 8.0, right: 8.0 } })
+fn nav(s: App, mut v: ui.View<Msg>, name: str, label: str, side: str, on: bool, msg: Msg, focus: bool = false) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { fill(s) } else { ui.Color.clear() }), hover_bg: .Some(if on { fill(s) } else { tint(s, 0.07) }), radius: 5.0, pad: ui.Insets { left: 8.0, right: 8.0 }
+        border: .Some(if focus { if on { on_color() } else { accent(s) } } else { ui.Color.clear() }), border_w: 1.0
+    })
     v.row("nav", ui.Box { style: st, h: .Fixed(27.0), gap: 7.0, align: .Center }) { mut v =>
         icon(mut v, "i", name, 11.5, if on { on_color() } else { soft(s) })
         let f = font(12.5, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
@@ -522,7 +541,7 @@ fn main_view(s: App, mut v: ui.View<Msg>) {
                         // Blocks input (wheel included) from reaching the page under the drawer.
                         let clip = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(panel(s)), clip_children: true })
                         v.row("drawer", ui.Box { style: clip, w: .Fixed(shown), h: .Fill }) { mut v =>
-                            let edge = box_style(mut v, line(s))
+                            let edge = box_style(mut v, if s.zone is .Detail { accent(s) } else { line(s) })
                             v.rect("edge", ui.Box { style: edge, w: .Fixed(1.0), h: .Fill })
                             if s.open { drawer(s, mut v, full - 1.0) }
                         }
@@ -560,31 +579,49 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
         v.on_click(.OpenPal(.Contexts))
         v.on_right_click(.PinMenu(s.at.clone()))
         v.describe_label("Switch cluster, now ${cluster_name}")
-        v.scroll("kinds", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 16.0 } }) { mut v =>
-            v.col("over", ui.Box {}) { mut v => nav(s, mut v, "chart.pie", "Overview", "", s.over, .Overview) }
-            if s.stars.len() > 0 {
-                v.row("stars", ui.Box { h: .Fixed(29.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", "Favorites", text_style(mut v, muted(s), 11.0, ui.FACE_SEMIBOLD)) }
-                for i in 0..s.kinds.len() { if s.starred(i) { v.col_at("star", i, ui.Box {}) { mut v => entry(s, mut v, i) } } }
+        let rows = side_rows(s)
+        let n = rows.len()
+        let clip = v.style(ui.Style { clip_children: true })
+        let at = ui.ListAt { first: 0, end: n, anchor: 0, top: SIDE_TOP - s.side_y, sticky: .None, count: n }
+        v.list("kinds", ui.Box { style: clip, h: .Fill }, at) { mut v =>
+            for k in 0..n { side_row(s, mut v, rows[k], k) }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.SideWheel(dy)), _ => .Pass } }
+    }
+}
+
+fn side_row(s: App, mut v: ui.View<Msg>, row: SideRow, k: u64) {
+    let focus = s.zone is .Side && k == s.side_cursor
+    match row.slot {
+        .Overview => v.row_ix(k, ui.Box { h: .Fixed(row.h), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.col("o", ui.Box {}) { mut v => nav(s, mut v, "chart.pie", "Overview", "", s.over, .Overview, focus) }
+        }
+        .StarHead => v.row_ix(k, ui.Box { h: .Fixed(row.h) }) { mut v =>
+            v.col("h", ui.Box { h: .Fixed(row.h - 1.0), justify: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                v.text("t", "Favorites", text_style(mut v, muted(s), 11.0, ui.FACE_SEMIBOLD))
             }
-            for n in 0..SECTIONS.len() {
-                let any = false
-                for k in s.kinds { if k.section == SECTIONS[n] { any = true; break } }
-                if !any { continue }
-                let hs = v.style(ui.Style { hover_bg: .Some(tint(s, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0) })
-                v.row_at("sec", n, ui.Box { style: hs, h: .Fixed(29.0), align: .Center }) { mut v =>
+        }
+        .Star(i) => v.row_ix(k, ui.Box { h: .Fixed(row.h), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.col("o", ui.Box {}) { mut v => entry(s, mut v, i, focus) }
+        }
+        .Sec(n) => {
+            let hs = v.style(ui.Style {
+                hover_bg: .Some(tint(s, 0.05)), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0)
+                border: .Some(if focus { accent(s) } else { ui.Color.clear() }), border_w: 1.0
+            })
+            v.row_ix(k, ui.Box { h: .Fixed(row.h), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.row("s", ui.Box { style: hs, h: .Fixed(row.h - 1.0), align: .Center }) { mut v =>
                     v.text("t", SECTIONS[n].label(), text_style(mut v, muted(s), 11.0, ui.FACE_SEMIBOLD))
                     v.spacer("s", .Fill, .Hug)
                     icon(mut v, "c", if s.folded[n] { "chevron.right" } else { "chevron.down" }, 8.0, muted(s))
                 }
-                v.on_click(.Fold(n))
-                v.describe(if s.folded[n] { 0 } else { ui.EXPANDED }, "")
-                v.describe_label(SECTIONS[n].label())
-                if s.folded[n] { continue }
-                for i in 0..s.kinds.len() {
-                    if s.kinds[i].section != SECTIONS[n] { continue }
-                    v.col_at("kind", i, ui.Box {}) { mut v => entry(s, mut v, i) }
-                }
             }
+            v.on_click(.Fold(n))
+            v.describe(if s.folded[n] { 0 } else { ui.EXPANDED }, "")
+            v.describe_label(SECTIONS[n].label())
+        }
+        .Kind(i) => v.row_ix(k, ui.Box { h: .Fixed(row.h), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.col("o", ui.Box {}) { mut v => entry(s, mut v, i, focus) }
         }
     }
 }
@@ -738,7 +775,10 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
             let on = !s.sel.is_empty() && s.rows[r].uid == s.sel
             let hot = s.rows[r].touched != 0 && s.mono < s.rows[r].touched + FLASH_NS
             let bg = if on { tint(s, 0.13) } else if hot { tone_color(s, .Busy).with_alpha(0.16) } else { ui.Color.clear() }
-            let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { tint(s, 0.16) } else { tint(s, 0.04) }), pad: ui.Insets.xy(12.0, 0.0) })
+            let st = v.style(ui.Style {
+                bg: .Some(bg), hover_bg: .Some(if on { tint(s, 0.16) } else { tint(s, 0.04) }), pad: ui.Insets.xy(12.0, 0.0)
+                border: .Some(if on && s.zone is .Table { accent(s) } else { ui.Color.clear() }), border_w: 1.0
+            })
             v.row_ix(i, ui.Box { style: st, h: .Fixed(ROW_H), align: .Center }) { mut v =>
                 check(s, mut v, s.marks.len() > 0 && s.marked(s.rows[r].uid), false, "Mark ${s.rows[r].name}", .Mark(r))
                 for c in 0..s.cols.len() {
@@ -951,102 +991,102 @@ fn tab(s: App, mut v: ui.View<Msg>, key: str, name: str, label: str, t: Tab) {
     v.describe_label(label)
 }
 
-fn overview(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
-    v.scroll("over", ui.Box { h: .Fill, gap: 5.0, pad: ui.Insets.all(16.0) }) { mut v =>
-        let name = text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR)
-        let value = text_style(mut v, ink(s), 12.5, ui.FACE_REGULAR)
-        let room = w - 32.0
-        if s.charts.len() > 0 { charts(s, mut v, room); v.spacer("gap", .Fill, .Fixed(8.0)) }
-        for c in 0..s.cols.len() {
-            let text = if s.cols[c].name == "Age" && s.rows[i].created > 0 { age(s.rows[i].created, s.wall) } else { cell(s.rows[i], c) }
-            if text.is_empty() || text == "<none>" { continue }
-            v.row_ix(c, ui.Box { gap: 12.0 }) { mut v =>
-                v.text_box("k", s.cols[c].name, .Fixed(key_w(room)), .Hug, name)
-                v.text_box("v", text, .Fixed(room - key_w(room) - 12.0), .Hug, value)
-            }
-        }
-        for n in 0..s.kin.len() { kin(s, mut v, n, room) }
-        for n in 0..s.details.parts.len() { v.col_at("part", n, ui.Box { gap: 4.0 }) { mut v => part(s, mut v, s.details.parts[n], room) } }
-        if s.cert.facts.len() > 0 { v.col("cert", ui.Box { gap: 4.0 }) { mut v => part(s, mut v, s.cert, room) } }
-        if s.kinds[s.kind].is_own() { return }
-        section(s, mut v, "eh", "Events")
-        if s.events.len() == 0 { v.text("none", "No recent events", name) }
-        for e in 0..s.events.len() {
-            let f = s.events[e].split("\t")
-            let bad = f.len() > 1 && f[1] == "Warning"
-            let card = v.style(ui.Style { bg: .Some(raised(s)), radius: 8.0, pad: ui.Insets.xy(11.0, 8.0), fade_enter: true })
-            v.col_at("ev", e, ui.Box { style: card, gap: 2.0 }) { mut v =>
-                let top = text_style(mut v, if bad { tone_color(s, .Bad) } else { soft(s) }, 12.0, ui.FACE_MEDIUM)
-                v.text("r", if f.len() > 2 { "${f[2]}  ${f[0]}" } else { s.events[e].clone() }, top)
-                if f.len() > 3 { v.text("m", f[3], name) }
-            }
-        }
+fn overview(s: App, mut v: ui.View<Msg>, _i: u64, w: f32) {
+    let _ = w
+    let rows = overview_rows(s)
+    let n = rows.len()
+    if n == 0 { return }
+    let clip = v.style(ui.Style { clip_children: true })
+    let at = ui.ListAt { first: 0, end: n, anchor: 0, top: OVER_PAD - s.det_y, sticky: .None, count: n }
+    v.list("over", ui.Box { style: clip, h: .Fill }, at) { mut v =>
+        for k in 0..n { over_row(s, mut v, rows[k], k) }
     }
-}
-
-fn section(s: App, mut v: ui.View<Msg>, key: str, title: str) {
-    v.text(key, title, v.style(ui.Style { color: .Some(ink(s)), font: font(13.0, ui.FACE_SEMIBOLD), pad: ui.Insets { top: 14.0, bottom: 4.0 } }))
-    v.describe_heading()
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.DetailScroll(dy)), _ => .Pass } }
 }
 
 /// Width of the names at the left of the panel.
 fn key_w(room: f32) -> f32 { std.num.min(room * 0.34, 210.0) }
 
-fn part(s: App, mut v: ui.View<Msg>, p: Part, w: f32) {
-    section(s, mut v, "h", p.title)
-    let kw = key_w(w)
-    let kf = font(12.5, ui.FACE_REGULAR)
-    let dim = text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR)
-    for n in 0..p.facts.len() {
-        let f: view Fact = p.facts[n]
-        let color = if f.act is .Some(_) && !(f.tone is .Bad | .Busy) { accent(s) } else if f.tone is .None { ink(s) } else { tone_color(s, f.tone) }
-        let val = v.style(ui.Style { color: .Some(color), font: kf })
-        let key = cut(mut v, f.key, kw - 6.0, kf)
-        let line = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if f.act is .Some(_) { tint(s, 0.07) } else { ui.Color.clear() }), radius: 5.0 })
-        v.row_ix(n, ui.Box { style: line, gap: 12.0 }) { mut v =>
-            v.text_box("k", key, .Fixed(kw), .Hug, dim)
-            v.text_box("v", f.value, .Fixed(w - kw - 12.0), .Hug, val)
+fn over_row(s: App, mut v: ui.View<Msg>, r: OverRow, k: u64) {
+    let room = std.num.max(s.drawer_w() - 33.0, 40.0)
+    match r.kind {
+        .Chart => v.col_ix(k, ui.Box { h: .Fixed(r.h) }) { mut v =>
+            v.col("c", ui.Box { h: .Fixed(OVER_CHART_H), pad: ui.Insets { left: 16.0, right: 16.0 } }) { mut v => charts(s, mut v, room) }
         }
-        if f.act is .Some(m) { v.on_click(m.clone()); v.describe_label("${f.key} ${f.value}") }
-    }
-}
-
-/// Rows of a list inside the panel that show at once.
-const KIN_SHOWN: u64 = 30
-
-fn kin(s: App, mut v: ui.View<Msg>, n: u64, w: f32) {
-    let k: view Kin = s.kin[n]
-    if k.rows.len() == 0 { return }
-    v.col_at("kin", n, ui.Box { gap: 1.0 }) { mut v =>
-        section(s, mut v, "h", "${k.title}  ${k.rows.len()}")
-        let f = font(12.5, ui.FACE_REGULAR)
-        for r in 0..std.num.min(k.rows.len(), KIN_SHOWN) {
-            let row: view Row = k.rows[r]
-            let tone = health(k.cols, row.cells)
-            let word = named(k.cols, row.cells, "Status")
-            if word.is_empty() { word = named(k.cols, row.cells, "Ready") }
-            if k.kind == "ReplicaSet" { word = "${named(k.cols, row.cells, "Ready")} of ${named(k.cols, row.cells, "Desired")}" }
-            let label = row.name.clone()
-            let bad = named(k.cols, row.cells, "Critical")
-            if !bad.is_empty() {
-                // A security report: what it scanned, and how much it found.
-                word = "$bad critical, ${named(k.cols, row.cells, "High")} high"
-                tone = if bad != "0" { .Bad } else if named(k.cols, row.cells, "High") != "0" { .Busy } else { .Ok }
-                let image = named(k.cols, row.cells, "Repository")
-                if !image.is_empty() { label = move image }
+        .Head => v.col_ix(k, ui.Box { h: .Fixed(r.h), pad: ui.Insets { left: 16.0, right: 16.0, top: 8.0 } }) { mut v =>
+            let st = v.style(ui.Style { color: .Some(ink(s)), font: font(13.0, ui.FACE_SEMIBOLD) })
+            v.text_box("t", r.key, .Fixed(room), .Fixed(OVER_LINE), st)
+            v.describe_heading()
+        }
+        .Fact => {
+            let kw = key_w(room)
+            let vw = room - kw - 12.0
+            let kl = wrap_over(r.key, kw, 12.5)
+            let vl = wrap_over(r.value, vw, 12.5)
+            let lines = std.num.max(kl.len(), vl.len())
+            let clickable = r.act is .Some(_)
+            let active = clickable && !(r.tone is .Bad | .Busy)
+            let color = if active { accent(s) } else if r.tone is .None { ink(s) } else { tone_color(s, r.tone) }
+            let f = font(12.5, ui.FACE_REGULAR)
+            let dim = text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR)
+            let val = v.style(ui.Style { color: .Some(color), font: f })
+            let row_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()), hover_bg: .Some(if clickable { tint(s, 0.07) } else { ui.Color.clear() }), radius: 5.0
+                pad: ui.Insets { left: 16.0, right: 16.0 }
+            })
+            v.col_ix(k, ui.Box { h: .Fixed(r.h) }) { mut v =>
+                v.col("f", ui.Box { style: row_st, h: .Fixed(r.h - 6.0) }) { mut v =>
+                    for l in 0..lines {
+                        let kt = if l < kl.len() { cut(mut v, kl[l], kw, f) } else { "" }
+                        let vt = if l < vl.len() { cut(mut v, vl[l], vw, f) } else { "" }
+                        v.row_ix(l, ui.Box { h: .Fixed(OVER_LINE), gap: 12.0, align: .Center }) { mut v =>
+                            v.text_box("k", kt, .Fixed(kw), .Fixed(OVER_LINE), dim)
+                            v.text_box("v", vt, .Fixed(vw), .Fixed(OVER_LINE), val)
+                        }
+                    }
+                }
             }
+            if r.act is .Some(m) { v.on_click(m.clone()); v.describe_label("${r.key} ${r.value}") }
+        }
+        .Kin => {
+            let f = font(12.5, ui.FACE_REGULAR)
             let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(s, 0.07)), radius: 5.0 })
-            v.row_ix(r, ui.Box { style: st, h: .Fixed(25.0), align: .Center }) { mut v =>
-                let name = cut(mut v, label, w - 190.0, f)
-                v.text_box("n", name, .Fixed(w - 180.0), .Hug, text_style(mut v, accent(s), 12.5, ui.FACE_REGULAR))
-                let state = cut(mut v, word, 116.0, f)
-                v.text_box("s", state, .Fixed(122.0), .Hug, text_style(mut v, tone_color(s, tone), 12.5, ui.FACE_REGULAR))
-                v.text("a", age(row.created, s.wall), text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR))
+            v.col_ix(k, ui.Box { h: .Fixed(r.h), pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                v.row("r", ui.Box { style: st, h: .Fixed(r.h - 2.0), align: .Center }) { mut v =>
+                    let name = cut(mut v, r.key, room - 190.0, f)
+                    v.text_box("n", name, .Fixed(room - 180.0), .Fixed(OVER_LINE), text_style(mut v, accent(s), 12.5, ui.FACE_REGULAR))
+                    let state = cut(mut v, r.value, 116.0, f)
+                    v.text_box("s", state, .Fixed(122.0), .Fixed(OVER_LINE), text_style(mut v, tone_color(s, r.tone), 12.5, ui.FACE_REGULAR))
+                    v.text("a", r.extra, text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR))
+                }
             }
-            v.on_click(.Jump(Ref { kind: k.kind.clone(), ns: row.ns.clone(), name: row.name.clone() }))
-            v.describe_label(row.name)
+            if r.act is .Some(m) { v.on_click(m.clone()); v.describe_label(r.key) }
         }
-        if k.rows.len() > KIN_SHOWN { v.text("more", "and ${k.rows.len() - KIN_SHOWN} more", text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR)) }
+        .Plain => v.col_ix(k, ui.Box { h: .Fixed(r.h), pad: ui.Insets { left: 16.0, right: 16.0 } }) { mut v =>
+            let st = text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR)
+            v.text_box("t", r.key, .Fixed(room), .Fixed(OVER_LINE), st)
+        }
+        .Event => {
+            let inner = room - 22.0
+            let tl = wrap_over(r.key, inner, 12.0)
+            let dl = if r.value.is_empty() { Vec.new<str>() } else { wrap_over(r.value, inner, 12.5) }
+            let card = v.style(ui.Style { bg: .Some(raised(s)), radius: 8.0, pad: ui.Insets.xy(11.0, 8.0), fade_enter: true })
+            let top_st = text_style(mut v, if r.tone is .Bad { tone_color(s, .Bad) } else { soft(s) }, 12.0, ui.FACE_MEDIUM)
+            let det_st = text_style(mut v, muted(s), 12.5, ui.FACE_REGULAR)
+            v.col_ix(k, ui.Box { h: .Fixed(r.h), pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                v.col("e", ui.Box { style: card, h: .Fixed(r.h - OVER_GAP) }) { mut v =>
+                    let at: u64 = 0
+                    for l in 0..tl.len() {
+                        v.col_ix(at, ui.Box { h: .Fixed(OVER_EVENT_LINE) }) { mut v => v.text_box("t", tl[l].clone(), .Fixed(inner), .Fixed(OVER_EVENT_LINE), top_st) }
+                        at += 1
+                    }
+                    for l in 0..dl.len() {
+                        v.col_ix(at, ui.Box { h: .Fixed(OVER_EVENT_LINE) }) { mut v => v.text_box("t", dl[l].clone(), .Fixed(inner), .Fixed(OVER_EVENT_LINE), det_st) }
+                        at += 1
+                    }
+                }
+            }
+        }
     }
 }
 

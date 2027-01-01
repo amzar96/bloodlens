@@ -180,7 +180,11 @@ If the connection fails, the app stays on this page and shows the cause.
 | ⌘D | Show two tabs side by side |
 | ⇧⌘N | New window |
 | ⌘S | Save what the editor holds |
-| ↑ ↓ or j k, Enter, Esc | Move, open, close |
+| Tab, Shift+Tab | Switch between the sidebar, table and details panel |
+| ↑ ↓ or j k | Sidebar: move the cursor. Table: move the selection. Details: scroll |
+| PageUp, PageDown, Home, End | Move by page, or to the top or bottom of the active list or details panel |
+| ← → | Sidebar: fold or unfold a section. Details: switch tabs |
+| Enter, Esc | Open, or close the details panel and go back |
 | o, y, l, s, e | Overview, YAML, logs, shell, edit |
 | ⌘C | Copy the name, or the YAML or log on screen |
 | ⌘⌫ | Delete. Confirm with ⌘Enter |

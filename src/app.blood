@@ -27,12 +27,52 @@ const NODE_USE_ID: u64 = 3
 const ROOM_ID: u64 = 4
 /// Warnings kept for the overview.
 const WARN_KEEP: u64 = 100
+/// The details panel's list rows. Every row is laid out with a fixed height so keyboard scrolling
+/// can clamp exactly without a viewport measure.
+pub const OVER_PAD: f32 = 16.0;
+pub const OVER_GAP: f32 = 5.0;
+pub const OVER_LINE: f32 = 18.0;
+pub const OVER_CHART_H: f32 = 160.0;
+pub const OVER_HEAD_H: f32 = 32.0;
+pub const OVER_KIN_H: f32 = 27.0;
+pub const OVER_PLAIN_H: f32 = 24.0;
+pub const OVER_EVENT_LINE: f32 = 17.0;
+pub const OVER_STEP: f32 = 48.0;
+pub const KIN_SHOWN: u64 = 30;
+/// The sidebar's fixed row slots, including the one-point gap under each row.
+pub const SIDE_TOP: f32 = 8.0;
+pub const SIDE_BOTTOM: f32 = 16.0;
+pub const SIDE_ROW_H: f32 = 28.0;
+pub const SIDE_SEC_H: f32 = 30.0;
 
 @derive(Copy, Eq, Show)
 pub enum Phase { Picking, Connecting, Connected }
 
 @derive(Copy, Eq, Show)
 pub enum Tab { Overview, Yaml, Values }
+
+/// The region that takes arrow keys.
+@derive(Copy, Eq, Show)
+pub enum Zone { Side, Table, Detail }
+
+@derive(Copy, Eq)
+pub enum SideSlot { Overview, StarHead, Star(u64), Sec(u64), Kind(u64) }
+
+@derive(Copy)
+pub struct SideRow { slot: SideSlot, h: f32 }
+
+@derive(Copy, Eq)
+pub enum OverKind { Chart, Head, Fact, Kin, Plain, Event }
+
+pub struct OverRow {
+    kind: OverKind
+    key: str = ""
+    value: str = ""
+    extra: str = ""
+    tone: Tone = .None
+    act: Option<Msg> = .None
+    h: f32 = 0.0
+}
 
 @derive(Copy, Eq, Show)
 pub enum Pal { Closed, All, Namespaces, Contexts, Actions, Pins }
@@ -92,6 +132,19 @@ pub enum Msg {
     Shut
     Show(Tab)
     TextWheel(f32)
+    /// Switches keyboard focus between the sidebar, table and details panel.
+    ZoneStep(i64)
+    SideMove(i64)
+    SideEnter
+    /// Folds the current sidebar section when true, and unfolds it when false.
+    SideFold(bool)
+    SideWheel(f32)
+    /// Moves the active details pane one line, or one page, or by points.
+    DetailStep(i64)
+    DetailPage(i64)
+    DetailScroll(f32)
+    /// Cycles the details tabs left or right.
+    TabStep(i64)
     /// Opens the log of the selected object in the dock.
     Logs
     /// Opens the log of one container of the selected pod.
@@ -285,6 +338,13 @@ pub struct App {
     desc: bool = false
     y: f32 = 0.0
     sel: str = ""
+    /// Which region consumes arrows.
+    zone: Zone = .Table
+    /// Position in the flat sidebar list, and its scroll offset.
+    side_cursor: u64 = 0
+    side_y: f32 = 0.0
+    /// Scroll offset of the details Overview.
+    det_y: f32 = 0.0
     /// Uids of the rows that a change applies to. Empty means the selected one.
     marks: Vec<str> = []
 
@@ -502,6 +562,201 @@ fn App.clamp_y(mut s: App) {
 }
 
 pub fn App.text_max(s: App) -> f32 { std.num.max(s.text.rows.len().to_f32() * LINE_H + 8.0 - s.text_h(), 0.0) }
+
+/// Height of the details body below its tabs.
+pub fn App.det_h(s: App) -> f32 { std.num.max(s.h - TOP_H - TABS_H, 0.0) }
+
+/// Height of the sidebar list below the cluster row.
+pub fn App.side_view_h(s: App) -> f32 { std.num.max(s.h - TOP_H - 50.0, 0.0) }
+
+pub fn App.side_max(s: App) -> f32 {
+    let sum: f32 = 0.0
+    for r in side_rows(s) { sum += r.h }
+    std.num.max(SIDE_TOP + sum + SIDE_BOTTOM - s.side_view_h(), 0.0)
+}
+
+pub fn App.det_max(s: App) -> f32 {
+    let total: f32 = OVER_PAD * 2.0
+    for r in overview_rows(s) { total += r.h }
+    std.num.max(total - s.det_h(), 0.0)
+}
+
+pub fn side_rows(s: App) -> Vec<SideRow> {
+    let out: Vec<SideRow> = []
+    out.push(SideRow { slot: .Overview, h: SIDE_ROW_H })
+    if s.stars.len() > 0 {
+        out.push(SideRow { slot: .StarHead, h: SIDE_SEC_H })
+        for i in 0..s.kinds.len() { if s.starred(i) { out.push(SideRow { slot: .Star(i), h: SIDE_ROW_H }) } }
+    }
+    for n in 0..SECTIONS.len() {
+        let any = for k in s.kinds { if k.section == SECTIONS[n] { break true } } else { false }
+        if !any { continue }
+        out.push(SideRow { slot: .Sec(n), h: SIDE_SEC_H })
+        if s.folded[n] { continue }
+        for i in 0..s.kinds.len() { if s.kinds[i].section == SECTIONS[n] { out.push(SideRow { slot: .Kind(i), h: SIDE_ROW_H }) } }
+    }
+    out
+}
+
+fn side_sec_of(s: App, kind: u64) -> Option<u64> {
+    if kind >= s.kinds.len() { return .None }
+    for n in 0..SECTIONS.len() { if SECTIONS[n] == s.kinds[kind].section { return .Some(n) } }
+    .None
+}
+
+fn side_find(rows: Vec<SideRow>, slot: SideSlot) -> Option<u64> {
+    for j in 0..rows.len() { if rows[j].slot == slot { return .Some(j) } }
+    .None
+}
+
+fn App.side_show(mut s: App) {
+    let rows = side_rows(s)
+    if rows.len() == 0 { s.side_cursor = 0; s.side_y = 0.0; return }
+    s.side_cursor = std.num.min(s.side_cursor, rows.len() - 1)
+    let top: f32 = SIDE_TOP
+    for j in 0..s.side_cursor { top += rows[j].h }
+    let bottom = top + rows[s.side_cursor].h - 1.0
+    let vh = s.side_view_h()
+    if top < s.side_y + SIDE_TOP { s.side_y = std.num.max(top - SIDE_TOP, 0.0) }
+    if bottom > s.side_y + vh - SIDE_TOP { s.side_y = bottom - vh + SIDE_TOP }
+    s.side_y = clamp(s.side_y, 0.0, s.side_max())
+}
+
+fn App.side_focus(mut s: App) {
+    let rows = side_rows(s)
+    let want = if s.over { SideSlot.Overview } else if s.kind < s.kinds.len() { SideSlot.Kind(s.kind) } else { SideSlot.Overview }
+    let at: u64 = 0
+    if side_find(rows, want) is .Some(j) { at = j }
+    else if !s.over {
+        if side_sec_of(s, s.kind) is .Some(n) {
+            if side_find(rows, SideSlot.Sec(n)) is .Some(j) { at = j }
+        }
+    }
+    s.side_cursor = at
+    s.side_show()
+}
+
+fn App.side_follow(mut s: App, slot: SideSlot) {
+    let rows = side_rows(s)
+    if side_find(rows, slot) is .Some(j) { s.side_cursor = j }
+    s.side_show()
+}
+
+/// How many characters fit in `width` points at `pt`, kept on the short side so lines never
+/// overflow their fixed row.
+pub fn over_chars(width: f32, pt: f32) -> u64 {
+    let per = if pt >= 13.0 { 7.3 } else { 6.9 }
+    std.num.max((width / per).to_u64(), 6)
+}
+
+/// Splits text into lines for the fixed-height overview rows. The same split gives the height.
+pub fn wrap_over(text: str, width: f32, pt: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { out.push(""); return out }
+    let cap = over_chars(width, pt)
+    let b: [u8] = text
+    let from: u64 = 0
+    let n: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 10 {
+            out.push(text[from..i].clone())
+            from = i + 1
+            n = 0
+            continue
+        }
+        let start = c < 128 || c >= 192
+        if start && n == cap {
+            out.push(text[from..i].clone())
+            from = i
+            n = 0
+        }
+        if start { n += 1 }
+    }
+    out.push(text[from..b.len()].clone())
+    out
+}
+
+fn over_fact(key: str, value: str, tone: Tone, act: Option<Msg>, room: f32) -> OverRow {
+    let kw = std.num.min(room * 0.34, 210.0)
+    let vw = room - kw - 12.0
+    let a = wrap_over(key, kw, 12.5).len()
+    let b = wrap_over(value, vw, 12.5).len()
+    let n = std.num.max(a, b)
+    OverRow { kind: .Fact, key: key.clone(), value: value.clone(), tone, act: act.clone(), h: n.to_f32() * OVER_LINE + 6.0 }
+}
+
+fn over_event(top: str, detail: str, tone: Tone, room: f32) -> OverRow {
+    let inner = room - 22.0
+    let a = wrap_over(top, inner, 12.0).len()
+    let b = if detail.is_empty() { 0 } else { wrap_over(detail, inner, 12.5).len() }
+    let card = 16.0 + (a + b).to_f32() * OVER_EVENT_LINE
+    OverRow { kind: .Event, key: top.clone(), value: detail.clone(), tone, h: card + OVER_GAP }
+}
+
+/// The details Overview as fixed-height rows. The view draws the same rows so keyboard scrolling
+/// knows the exact bottom without measuring text in `update`.
+pub fn overview_rows(s: App) -> Vec<OverRow> {
+    let out: Vec<OverRow> = []
+    let .Some(i) = s.selected() else { return out }
+    if s.kinds.len() == 0 { return out }
+    let room = std.num.max(s.drawer_w() - 33.0, 40.0)
+    if s.charts.len() > 0 { out.push(OverRow { kind: .Chart, h: OVER_CHART_H + OVER_GAP }) }
+    for c in 0..s.cols.len() {
+        let text = if s.cols[c].name == "Age" && s.rows[i].created > 0 { age(s.rows[i].created, s.wall) } else { cell(s.rows[i], c) }
+        if text.is_empty() || text == "<none>" { continue }
+        out.push(over_fact(s.cols[c].name, text, .None, .None, room))
+    }
+    for n in 0..s.kin.len() {
+        let k = s.kin[n].clone()
+        if k.rows.len() == 0 { continue }
+        out.push(OverRow { kind: .Head, key: "${k.title}  ${k.rows.len()}", h: OVER_HEAD_H })
+        let f = k.kind.clone()
+        for r in 0..std.num.min(k.rows.len(), KIN_SHOWN) {
+            let row = k.rows[r].clone()
+            let tone = health(k.cols, row.cells)
+            let word = named(k.cols, row.cells, "Status")
+            if word.is_empty() { word = named(k.cols, row.cells, "Ready") }
+            if k.kind == "ReplicaSet" { word = "${named(k.cols, row.cells, "Ready")} of ${named(k.cols, row.cells, "Desired")}" }
+            let label = row.name.clone()
+            let bad = named(k.cols, row.cells, "Critical")
+            if !bad.is_empty() {
+                word = "$bad critical, ${named(k.cols, row.cells, "High")} high"
+                tone = if bad != "0" { .Bad } else if named(k.cols, row.cells, "High") != "0" { .Busy } else { .Ok }
+                let image = named(k.cols, row.cells, "Repository")
+                if !image.is_empty() { label = move image }
+            }
+            let act = Msg.Jump(Ref { kind: f.clone(), ns: row.ns.clone(), name: row.name.clone() })
+            out.push(OverRow { kind: .Kin, key: label, value: word, extra: age(row.created, s.wall), tone, act: .Some(act), h: OVER_KIN_H })
+        }
+        if k.rows.len() > KIN_SHOWN {
+            out.push(OverRow { kind: .Plain, key: "and ${k.rows.len() - KIN_SHOWN} more", h: OVER_PLAIN_H })
+        }
+    }
+    for p in s.details.parts {
+        if p.facts.len() == 0 { continue }
+        out.push(OverRow { kind: .Head, key: p.title.clone(), h: OVER_HEAD_H })
+        for f in p.facts { out.push(over_fact(f.key, f.value, f.tone, f.act, room)) }
+    }
+    if s.cert.facts.len() > 0 {
+        out.push(OverRow { kind: .Head, key: s.cert.title.clone(), h: OVER_HEAD_H })
+        for f in s.cert.facts { out.push(over_fact(f.key, f.value, f.tone, f.act, room)) }
+    }
+    if s.kinds[s.kind].is_own() { return out }
+    out.push(OverRow { kind: .Head, key: "Events", h: OVER_HEAD_H })
+    if s.events.len() == 0 {
+        out.push(OverRow { kind: .Plain, key: "No recent events", h: OVER_PLAIN_H })
+        return out
+    }
+    for e in s.events {
+        let f = e.split("\t")
+        let bad = f.len() > 1 && f[1] == "Warning"
+        let top = if f.len() > 2 { "${f[2]}  ${f[0]}" } else { e.clone() }
+        let detail = if f.len() > 3 { f[3].clone() } else { "" }
+        out.push(over_event(top, detail, if bad { .Bad } else { .None }, room))
+    }
+    out
+}
 
 pub fn App.say(mut s: App, text: str, bad: bool) {
     s.toast = text.clone()
@@ -825,12 +1080,14 @@ priv fn App.stop_text(mut s: App) {
     s.text = Text { across: s.across() }
     s.text_loading = false
     s.text_error = ""
+    s.det_y = 0.0
 }
 
 fn App.close_drawer(mut s: App) {
     s.stop_text()
     s.open = false
     s.reveal = false
+    if s.zone is .Detail { s.zone = .Table }
     // Decoded documents may hold a Secret, so they don't outlive the drawer.
     s.raw = ""
 }
@@ -1250,6 +1507,8 @@ pub fn App.update(mut s: App, move msg: Msg) {
         }
         .Sized(w, h) => {
             s.w = w; s.h = h; s.clamp_y()
+            s.side_y = clamp(s.side_y, 0.0, s.side_max())
+            s.det_y = clamp(s.det_y, 0.0, s.det_max())
             if s.across() != s.text.across { s.text.across = s.across(); s.text.rewrap() }
             s.text.y = if s.text.follow { s.text_max() } else { std.num.min(s.text.y, s.text_max()) }
             s.dock_fit()
@@ -1320,8 +1579,97 @@ pub fn App.update(mut s: App, move msg: Msg) {
             if s.starred(i) { s.stars.retain({ x => x != k }); s.say("Removed from favorites", false) } else { s.stars.push(k); s.say("Added to favorites", false) }
             s.save = true
         }
-        .Fold(n) => s.folded[n] = !s.folded[n]
+        .Fold(n) => {
+            s.folded[n] = !s.folded[n]
+            let rows = side_rows(s)
+            if rows.len() > 0 && s.side_cursor >= rows.len() { s.side_cursor = rows.len() - 1 }
+            s.side_y = clamp(s.side_y, 0.0, s.side_max())
+        }
         .FoldWarnings => s.warn_folded = !s.warn_folded
+        .ZoneStep(d) => {
+            let at: u64 = match s.zone { .Side => 0, .Table => 1, .Detail => 2 }
+            let n: u64 = if s.open { 3 } else { 2 }
+            let cur = std.num.min(at, n - 1)
+            let next = if d >= 0 { (cur + 1) % n } else { (cur + n - 1) % n }
+            s.focus = .Clear
+            if next == 0 { s.zone = .Side; s.side_focus() }
+            else if next == 1 { s.zone = .Table }
+            else { s.zone = .Detail }
+        }
+        .SideMove(d) => {
+            let rows = side_rows(s)
+            if rows.len() == 0 { return }
+            s.side_cursor = std.num.max(0, std.num.min(s.side_cursor.to_i64() + d, rows.len().to_i64() - 1)).to_u64()
+            s.side_show()
+        }
+        .SideEnter => {
+            let rows = side_rows(s)
+            if s.side_cursor >= rows.len() { return }
+            let slot = rows[s.side_cursor].slot
+            match slot {
+                .Overview => { s.update(.Overview); s.side_follow(slot) }
+                .Star(i) | .Kind(i) => { s.update(.Kind(i)); s.side_follow(slot) }
+                .Sec(n) => {
+                    s.folded[n] = !s.folded[n]
+                    let now = side_rows(s)
+                    s.side_cursor = side_find(now, SideSlot.Sec(n)) ?? 0
+                    s.side_show()
+                }
+                .StarHead => ()
+            }
+        }
+        .SideFold(fold) => {
+            let rows = side_rows(s)
+            if s.side_cursor >= rows.len() { return }
+            let slot = rows[s.side_cursor].slot
+            let sec: Option<u64> = match slot {
+                .Sec(n) => .Some(n)
+                .Kind(i) => side_sec_of(s, i)
+                .Star(i) => side_sec_of(s, i)
+                .Overview => .None
+                .StarHead => .None
+            }
+            let .Some(n) = sec else { return }
+            if fold { s.folded[n] = true } else { s.folded[n] = false }
+            let now = side_rows(s)
+            let want = if fold { SideSlot.Sec(n) } else { slot }
+            if side_find(now, want) is .Some(j) {
+                s.side_cursor = j
+            } else if side_find(now, SideSlot.Sec(n)) is .Some(j) {
+                s.side_cursor = j
+            } else {
+                s.side_cursor = std.num.min(s.side_cursor, std.num.max(now.len(), 1) - 1)
+            }
+            s.side_show()
+        }
+        .SideWheel(dy) => s.side_y = clamp(s.side_y + dy, 0.0, s.side_max())
+        .DetailStep(d) => {
+            let step = if s.tab is .Overview { OVER_STEP } else { LINE_H * 3.0 }
+            s.update(.DetailScroll(step * d.to_f32()))
+        }
+        .DetailPage(d) => {
+            let view = if s.tab is .Overview { s.det_h() } else { s.text_h() }
+            let step = std.num.max(view - std.num.max(OVER_LINE, LINE_H), 48.0)
+            s.update(.DetailScroll(step * d.to_f32()))
+        }
+        .DetailScroll(dy) => {
+            if s.tab is .Overview {
+                s.det_y = clamp(s.det_y + dy, 0.0, s.det_max())
+            } else {
+                s.text.y = clamp(s.text.y + dy, 0.0, s.text_max())
+            }
+        }
+        .TabStep(d) => {
+            if !s.open || s.kinds.len() == 0 { return }
+            let tabs: Vec<Tab> = [Tab.Overview]
+            let k = s.current_kind()
+            if k.resource != "charts" { tabs.push(Tab.Yaml) }
+            if k.group == "helm" && k.resource == "releases" { tabs.push(Tab.Values) }
+            if tabs.len() < 2 { return }
+            let at = tabs.find_index({ t => t == s.tab }) ?? 0
+            let next = if d >= 0 { (at + 1) % tabs.len() } else { (at + tabs.len() - 1) % tabs.len() }
+            s.update(.Show(tabs[next]))
+        }
         .Namespace(n) => {
             s.pal = .Closed; s.focus = .Clear
             if s.ns != n { s.ns = move n; s.load() }
@@ -1329,7 +1677,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
 
         .Filter(f) => { s.filter = move f; s.y = 0.0; s.arrange() }
         .FilterFocus(on) => s.filter_focused = on
-        .FocusFilter => s.focus = if s.at_home() { .Clusters } else { .Filter }
+        .FocusFilter => { s.focus = if s.at_home() { .Clusters } else { .Filter }; s.zone = .Table }
         .PinMenu(t) => {
             s.pin_at = move t
             s.renaming = s.pin_at.clone()
@@ -1359,6 +1707,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
             if s.kinds[s.kind].group == "local" { s.update(.Menu(r)); return }
             s.sel = s.rows[r].uid.clone()
             s.reopen()
+            s.zone = .Detail
         }
         .Menu(r) => if r < s.rows.len() {
             if s.rows[r].uid != s.sel { s.close_drawer(); s.sel = s.rows[r].uid.clone() }
@@ -1377,12 +1726,17 @@ pub fn App.update(mut s: App, move msg: Msg) {
         .Open => {
             // The filter may have hidden the selected row, or none may be selected yet.
             if s.selected_at() is .None { s.update(.Move(0)) }
-            if s.selected_at() is .Some(_) { s.focus = .Clear; s.reopen() }
+            if s.selected_at() is .Some(_) {
+                s.focus = .Clear
+                if !s.open { s.reopen() }
+                s.zone = .Detail
+            }
         }
         .Back => {
             if !(s.ask is .None) { s.ask = .None; s.want_chart = "" }
             else if !(s.pal is .Closed) { s.pal = .Closed; s.focus = .Clear }
-            else if s.open { s.close_drawer() }
+            else if s.open { s.close_drawer(); s.zone = .Table }
+            else if s.zone is .Side { s.zone = .Table }
             else if s.marks.len() > 0 && !s.at_home() { s.marks.clear() }
             else if s.phase is .Connecting { s.update(.Leave) }
             else if s.at_home() {
@@ -1392,8 +1746,11 @@ pub fn App.update(mut s: App, move msg: Msg) {
             else if !s.filter.is_empty() { s.filter = ""; s.focus = .Clear; s.arrange() }
             else { s.focus = .Clear }
         }
-        .Shut => { s.close_drawer(); s.focus = .Clear }
-        .Show(t) => { if !s.open { s.update(.Open) }; if s.open { s.tab = t; s.load_tab() } }
+        .Shut => { s.close_drawer(); s.focus = .Clear; s.zone = .Table }
+        .Show(t) => {
+            if !s.open { s.update(.Open) }
+            if s.open { s.tab = t; s.zone = .Detail; s.load_tab() }
+        }
         .TextWheel(dy) => s.text.y = clamp(s.text.y + dy, 0.0, s.text_max())
         .Logs => if s.selected() is .Some(i) {
             let k = s.current_kind()
@@ -1627,6 +1984,10 @@ priv fn App.leave(mut s: App) {
     s.ask = .None
     s.after = .None
     s.focus = .Clear
+    s.zone = .Table
+    s.side_cursor = 0
+    s.side_y = 0.0
+    s.det_y = 0.0
     s.phase = .Picking
     s.pick_moved = true
     s.at = Target {}

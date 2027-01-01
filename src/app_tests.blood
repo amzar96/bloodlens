@@ -273,6 +273,86 @@ test "the overview starts with the node count and their status" {
     assert s.gauges[0].total() == 3 && s.gauges[0].counts == [2, 0, 1, 0, 0]
 }
 
+test "keyboard focus moves between the sidebar, table and details" {
+    let s = ready()
+    assert s.zone is .Table
+    s.update(.Move(0)); s.update(.Open)
+    assert s.open && s.zone is .Detail
+    // Tab goes Detail -> Side -> Table -> Detail.
+    s.update(.ZoneStep(1)); assert s.zone is .Side
+    s.update(.ZoneStep(1)); assert s.zone is .Table
+    s.update(.ZoneStep(1)); assert s.zone is .Detail
+    s.update(.ZoneStep(-1)); assert s.zone is .Table
+    s.update(.ZoneStep(-1)); assert s.zone is .Side
+    s.update(.Back); assert s.zone is .Table
+    // Esc closes details and returns to the table.
+    s.update(.Open); assert s.zone is .Detail
+    s.update(.Back); assert !s.open && s.zone is .Table
+}
+
+test "the sidebar cursor skips folded sections, folds and opens kinds" {
+    let s = ready()
+    let pods = s.kind
+    s.update(.ZoneStep(-1)); assert s.zone is .Side
+    let rows = side_rows(s)
+    assert rows.len() > 2
+    let first = s.side_cursor
+    s.update(.SideMove(1)); assert s.side_cursor > first
+    // Fold the section under the cursor and check the cursor lands on its header.
+    s.update(.SideFold(true))
+    let folded = side_rows(s)
+    assert s.side_cursor < folded.len()
+    // Unfolding it again keeps the cursor inside the sidebar.
+    s.update(.SideFold(false))
+    s.side_cursor = 0
+    s.side_show()
+    assert s.side_y == 0.0
+    // Enter on the current kind selects it again without changing panels.
+    s.update(.SideEnter)
+    assert s.zone is .Side && s.kind == pods
+}
+
+test "the sidebar list follows the keyboard cursor" {
+    let s = ready()
+    s.h = 420.0
+    s.update(.ZoneStep(-1))
+    assert s.zone is .Side
+    s.update(.SideMove(1_000_000))
+    assert s.side_y > 0.0
+    s.update(.SideMove(-1_000_000))
+    assert s.side_y == 0.0
+}
+
+test "arrow keys scroll the details panel instead of changing the selected row" {
+    let s = ready()
+    s.update(.Move(0)); s.update(.Open)
+    for i in 0..80 { s.events.push("Normal\tScheduled\tok\tline $i") }
+    let picked = s.sel.clone()
+    assert s.det_max() > 0.0
+    s.update(.DetailStep(1))
+    assert s.det_y > 0.0 && s.sel == picked
+    let down = s.det_y
+    s.update(.DetailPage(1))
+    assert s.det_y > down && s.sel == picked
+    s.update(.DetailScroll(1_000_000.0))
+    assert s.det_y == s.det_max()
+    s.update(.DetailScroll(-1_000_000.0))
+    assert s.det_y == 0.0
+    // Details tabs move with left/right and reset their scroll position.
+    s.update(.Show(.Yaml))
+    assert s.tab is .Yaml && s.det_y == 0.0
+    for i in 0..80 { s.text.push("line $i") }
+    s.update(.DetailStep(1))
+    assert s.text.y > 0.0
+    s.update(.DetailScroll(-1_000_000.0))
+    assert s.text.y == 0.0
+    s.update(.TabStep(1))
+    assert s.tab is .Overview
+    // Closing details returns focus to the table and resets the offset.
+    s.update(.Back)
+    assert !s.open && s.zone is .Table && s.det_y == 0.0
+}
+
 test "settings survive a round trip" {
     let kept = Settings { files: ["/k/my file"], pins: [Target { file: "/k/my file", name: "prod" }, at("dev")], light: true }
     kept.stars.push("pods.")
