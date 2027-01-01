@@ -47,7 +47,7 @@ test "a wheel over the table scrolls it the way the Mac says" {
     s.h = 160.0
     let w = ui.Scene.open<Msg>(4096, 1280.0, 160.0)
     show(mut w, mut s)
-    let list = middle(w, ui.key("root").child("main").child("right").child("page").child("rows"))
+    let list = middle(w, page_id(ui.key("root")).child("rows"))
     let ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: -20 * 16, t_ns: 1 }
     let .Some(e) = ev.input(list.0, list.1) else { assert false; return }
     w.input_with(mut s, e, draw, on_msg)
@@ -83,7 +83,7 @@ test "a mouse can place the caret, select and type in the editor" {
     assert s.dock_doc(id, "kind: Pod\nspec:\n  a: 1\n")
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
     show(mut w, mut s)
-    let pane = ui.key("root").child("main").child("right").child("page").child("dock").child("panes").child("body").index(s.docks[0].id).child("edit")
+    let pane = pane_id(ui.key("root"), s.docks[0])
     let .Some(i) = w.slab.shown.find(pane) else { assert false; return }
     let r = w.slab.shown.presented[i]
     let y = r.y + LINE_H * 1.5
@@ -103,7 +103,7 @@ test "a mouse can place the caret, select and type in the editor" {
 test "a tick box marks a row without opening it" {
     let s = ready()
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
-    let rows = ui.key("root").child("main").child("right").child("page").child("rows")
+    let rows = page_id(ui.key("root")).child("rows")
     click(mut w, mut s, rows.index(0).child("check"))
     click(mut w, mut s, rows.index(2).child("check"))
     assert s.marks == ["3", "2"] && !s.open && s.sel.is_empty()
@@ -169,7 +169,7 @@ test "the status bar follows a dragged edge at once" {
     show(mut w, mut s)
     s.update(.Resize([("side", 300.0)]))
     show(mut w, mut s)
-    let foot = ui.key("root").child("main").child("right").child("page").child("foot")
+    let foot = page_id(ui.key("root")).child("foot")
     let .Some(i) = w.slab.shown.find(foot) else { assert false; return }
     assert w.slab.shown.presented[i].x == s.left_w()
 }
@@ -204,4 +204,19 @@ test "the details panel lies over the page, top to bottom, and nothing under it 
     // A new tab would be covered, so the panel makes way.
     let _ = s.open_editor("Edit web", .Replace)
     assert !s.open
+}
+
+test "focus finds the filter, the editor and the terminal where they are drawn" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    s.unlocked = true
+    let _ = s.open_editor("Edit db", .Replace)
+    s.update(.Dock(.NewTerm))
+    assert s.docks.len() == 2
+    for n in 0..2 {
+        s.update(.Dock(.Pick(n)))
+        show(mut w, mut s)
+        assert w.slab.shown.find(pane_id(ui.key("root"), s.docks[n])) is .Some(_)
+        assert w.slab.shown.find(filter_id(ui.key("root"))) is .Some(_)
+    }
 }

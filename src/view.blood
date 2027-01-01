@@ -425,6 +425,12 @@ fn problem(mut v: ui.View<Msg>, key: str, text: str) {
 
 // Main window --------------------------------------------------------------------------------------
 
+/// Where the main page sits under `root`. Focus and the tests find things through these.
+pub fn page_id(root: ui.Id) -> ui.Id { root.child("main").child("right").child("page") }
+pub fn filter_id(root: ui.Id) -> ui.Id { page_id(root).child("head").child("top").child("filter") }
+/// The terminal or the editor of one tab.
+pub fn pane_id(root: ui.Id, d: Dock) -> ui.Id { page_id(root).child("dock").child("panes").child("body").index(d.id).child(if d.kind is .Edit { "edit" } else { "term" }) }
+
 fn main_view(s: App, mut v: ui.View<Msg>) {
     let total = v.width()
     let open = v.spring("drawer", if s.open { 1.0 } else { 0.0 }, motion.SETTLE)
@@ -440,7 +446,7 @@ fn main_view(s: App, mut v: ui.View<Msg>) {
             let free = if s.open { wide - full } else { wide }
             let st = v.style(ui.Style { clip_children: true })
             v.col("page", ui.Box { style: st, w: .Fixed(wide), h: .Fill }) { mut v =>
-                v.row("top", ui.Box { w: .Fixed(free), h: .Hug }) { mut v => topbar(s, mut v, free) }
+                v.row("head", ui.Box { w: .Fixed(free), h: .Hug }) { mut v => topbar(s, mut v, free) }
                 hair(mut v, "h1")
                 if s.over { health_page(s, mut v, wide) } else { table(s, mut v, wide) }
                 footer(s, mut v, wide - free)
