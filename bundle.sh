@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds dist/Bloodlens.app, signed for this Mac only.
+# Builds dist/Bloodlens.app and the zip for a release. The signature holds no Apple identity, so macOS asks
+# before it opens a copy that somebody downloaded.
 set -eu
 cd "$(dirname "$0")"
 app=dist/Bloodlens.app/Contents
@@ -29,6 +30,7 @@ cat > "$app/Info.plist" <<'P'
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>BUILD</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 P
@@ -37,4 +39,5 @@ codesign --force --sign - dist/Bloodlens.app
 # macOS keeps showing the icon it knew for this path until it is told to look again.
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f dist/Bloodlens.app
 touch dist/Bloodlens.app
-echo "Built dist/Bloodlens.app"
+ditto -c -k --keepParent dist/Bloodlens.app dist/Bloodlens-macos-arm64.zip
+echo "Built dist/Bloodlens.app and dist/Bloodlens-macos-arm64.zip"
