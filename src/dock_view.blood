@@ -2,17 +2,17 @@
 namespace bloodlens
 
 fn dock(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
-    let st = v.style(ui.Style { bg: .Some(panel()), clip_children: true })
+    let st = v.style(ui.Style { bg: .Some(panel(s)), clip_children: true })
     v.col("dock", ui.Box { style: st, h: .Fixed(h) }) { mut v =>
-        let bar = v.style(ui.Style { bg: .Some(rgb(0x191b1e)), pad: ui.Insets { left: 8.0, right: 8.0 } })
+        let bar = v.style(ui.Style { bg: .Some(rail_bg(s)), pad: ui.Insets { left: 8.0, right: 8.0 } })
         v.row("bar", ui.Box { style: bar, h: .Fixed(DOCK_BAR), gap: 4.0, align: .Center }) { mut v =>
             let each = std.num.max(std.num.min((w - 180.0) / s.docks.len().to_f32() - 4.0, 210.0), 44.0)
             for i in 0..s.docks.len() { dock_tab(s, mut v, i, each) }
-            tool(mut v, "new", "plus", "New terminal  ⌘T", soft(), .Dock(.NewTerm))
+            tool(s, mut v, "new", "plus", "New terminal  ⌘T", soft(s), .Dock(.NewTerm))
             v.spacer("s", .Fill, .Hug)
-            if s.docks.len() > 1 { toggle(mut v, "split", "rectangle.split.2x1", if s.split.len() > 0 { "One tab  ⌘D" } else { "Side by side  ⌘D" }, s.split.len() > 0, .Dock(.Split)) }
-            tool(mut v, "full", if s.dock_full { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, if s.dock_full { "Smaller" } else { "Larger" }, soft(), .Dock(.Grow))
-            tool(mut v, "fold", if s.dock_folded { "chevron.up" } else { "chevron.down" }, if s.dock_folded { "Show  ⌘J" } else { "Hide  ⌘J" }, soft(), .Dock(.Fold))
+            if s.docks.len() > 1 { toggle(s, mut v, "split", "rectangle.split.2x1", if s.split.len() > 0 { "One tab  ⌘D" } else { "Side by side  ⌘D" }, s.split.len() > 0, .Dock(.Split)) }
+            tool(s, mut v, "full", if s.dock_full { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, if s.dock_full { "Smaller" } else { "Larger" }, soft(s), .Dock(.Grow))
+            tool(s, mut v, "fold", if s.dock_folded { "chevron.up" } else { "chevron.down" }, if s.dock_folded { "Show  ⌘J" } else { "Hide  ⌘J" }, soft(s), .Dock(.Fold))
         }
         v.on_drag() { e => match e.kind { .Start => .Some(.Dock(.Hold)), .Move => .Some(.Dock(.Drag(e.dy))), .End => .Some(.Grab("")), _ => .None } }
         if s.dock_folded || s.dock >= s.docks.len() { return }
@@ -20,7 +20,7 @@ fn dock(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
             let all = s.panes()
             for p in 0..all.len() {
                 let (i, wide) = all[p]
-                if p > 0 { let st = box_style(mut v, line()); v.rect("mid", ui.Box { style: st, w: .Fixed(1.0), h: .Fill }); wide -= 1.0 }
+                if p > 0 { let st = box_style(mut v, line(s)); v.rect("mid", ui.Box { style: st, w: .Fixed(1.0), h: .Fill }); wide -= 1.0 }
                 v.col_at("body", s.docks[i].id, ui.Box { w: .Fixed(wide), h: .Fill }) { mut v =>
                     match s.docks[i].kind { .Term => terminal(s, mut v, i), .Log => log_pane(s, mut v, i, wide), .Edit => edit_pane(s, mut v, i, wide) }
                 }
@@ -33,14 +33,14 @@ fn dock_tab(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
     let front = i == s.dock && !s.dock_folded
     // Both halves of a split look open, and the active one has the color.
     let on = front || (!s.dock_folded && s.split.find_index({ x => x == s.docks[i].id }) is .Some(_))
-    let st = v.style(ui.Style { bg: .Some(if on { panel() } else { ui.Color.clear() }), hover_bg: .Some(if on { panel() } else { tint(0.06) }), radius: 5.0, pad: ui.Insets { left: 8.0, right: 2.0 } })
+    let st = v.style(ui.Style { bg: .Some(if on { panel(s) } else { ui.Color.clear() }), hover_bg: .Some(if on { panel(s) } else { tint(s, 0.06) }), radius: 5.0, pad: ui.Insets { left: 8.0, right: 2.0 } })
     v.row_at("tab", s.docks[i].id, ui.Box { style: st, w: .Fixed(w), h: .Fixed(26.0), gap: 5.0, align: .Center }) { mut v =>
-        icon(mut v, "i", match s.docks[i].kind { .Term => "terminal", .Log => "text.alignleft", .Edit => "pencil" }, 10.5, if front { accent() } else { muted() })
+        icon(mut v, "i", match s.docks[i].kind { .Term => "terminal", .Log => "text.alignleft", .Edit => "pencil" }, 10.5, if front { accent(s) } else { muted(s) })
         let title = cut(mut v, s.docks[i].title, w - 58.0, font(12.0, ui.FACE_REGULAR))
-        v.text("t", title, text_style(mut v, if on { ink() } else { soft() }, 12.0, ui.FACE_REGULAR))
+        v.text("t", title, text_style(mut v, if on { ink(s) } else { soft(s) }, 12.0, ui.FACE_REGULAR))
         v.spacer("s", .Fill, .Hug)
-        let xs = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(0.14)), radius: 4.0 })
-        v.col("x", ui.Box { style: xs, w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v => icon(mut v, "i", "xmark", 8.5, muted()) }
+        let xs = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(s, 0.14)), radius: 4.0 })
+        v.col("x", ui.Box { style: xs, w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v => icon(mut v, "i", "xmark", 8.5, muted(s)) }
         v.on_click(.Dock(.Close(i)))
         v.describe_label("Close ${s.docks[i].title}")
     }
@@ -55,7 +55,7 @@ fn App.to_tab(s: App, i: u64, move m: DockMsg) -> Msg { if i == s.dock { .Dock(m
 fn terminal(s: App, mut v: ui.View<Msg>, i: u64) {
     let d: view Dock = s.docks[i]
     let .Some(p) = d.pane else { return }
-    let st = v.style(ui.Style { bg: .Some(rgb(0x0f1116)), clip_children: true, pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 2.0 } })
+    let st = v.style(ui.Style { bg: .Some(term_bg()), clip_children: true, pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 2.0 } })
     v.col("term", ui.Box { style: st, h: .Fill }) { mut v => ui.terminal.view_pane(p, mut v) }
     // Once the program has ended, keys go back to the app.
     if d.over { return }
@@ -66,8 +66,8 @@ fn terminal(s: App, mut v: ui.View<Msg>, i: u64) {
 }
 
 /// A button that stays pressed.
-fn toggle(mut v: ui.View<Msg>, key: str, name: str, label: str, on: bool, msg: Msg) {
-    tool(mut v, key, name, label, if on { accent() } else { soft() }, msg)
+fn toggle(s: App, mut v: ui.View<Msg>, key: str, name: str, label: str, on: bool, msg: Msg) {
+    tool(s, mut v, key, name, label, if on { accent(s) } else { soft(s) }, msg)
     v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 }
 
@@ -76,23 +76,23 @@ fn log_pane(s: App, mut v: ui.View<Msg>, n: u64, w: f32) {
     v.row("tools", ui.Box { h: .Fixed(DOCK_TOOLS), gap: 5.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         let names = d.containers()
         if names.len() > 1 {
-            pill(mut v, "all", "All containers", d.only.is_empty(), s.to_tab(n, .Only("")))
-            for i in 0..std.num.min(names.len(), 5) { v.col_ix(i, ui.Box { w: .Hug }) { mut v => pill(mut v, "c", names[i], d.only == names[i], s.to_tab(n, .Only(names[i].clone()))) } }
+            pill(s, mut v, "all", "All containers", d.only.is_empty(), s.to_tab(n, .Only("")))
+            for i in 0..std.num.min(names.len(), 5) { v.col_ix(i, ui.Box { w: .Hug }) { mut v => pill(s, mut v, "c", names[i], d.only == names[i], s.to_tab(n, .Only(names[i].clone()))) } }
         }
         let note = if d.pods.len() > 1 { "${d.pods.len()} pods" } else { "" }
-        v.text("n", if d.find.is_empty() { note } else { "${d.text.lines.len()} of ${d.lines.len()} lines" }, text_style(mut v, muted(), 12.0, ui.FACE_REGULAR))
+        v.text("n", if d.find.is_empty() { note } else { "${d.text.lines.len()} of ${d.lines.len()} lines" }, text_style(mut v, muted(s), 12.0, ui.FACE_REGULAR))
         v.spacer("s", .Fill, .Hug)
-        let spec = search(mut v, std.num.min(w * 0.25, 220.0))
+        let spec = search(s, mut v, std.num.min(w * 0.25, 220.0))
         v.field("find", "Show lines with", d.find, spec, { move t => s.to_tab(n, .Find(move t)) })
-        toggle(mut v, "ts", "clock", "Times", d.stamps, s.to_tab(n, .Stamps))
-        toggle(mut v, "old", "clock.arrow.circlepath", "Before the last restart", d.previous, s.to_tab(n, .Previous))
-        tool(mut v, "copy", "doc.on.doc", "Copy", soft(), s.to_tab(n, .CopyText))
-        tool(mut v, "save", "square.and.arrow.down", "Save to a file", soft(), s.to_tab(n, .SaveLog))
+        toggle(s, mut v, "ts", "clock", "Times", d.stamps, s.to_tab(n, .Stamps))
+        toggle(s, mut v, "old", "clock.arrow.circlepath", "Before the last restart", d.previous, s.to_tab(n, .Previous))
+        tool(s, mut v, "copy", "doc.on.doc", "Copy", soft(s), s.to_tab(n, .CopyText))
+        tool(s, mut v, "save", "square.and.arrow.down", "Save to a file", soft(s), s.to_tab(n, .SaveLog))
     }
-    hair(mut v, "h")
-    if !d.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => problem(mut v, "e", d.error) }; return }
+    hair(s, mut v, "h")
+    if !d.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => problem(s, mut v, "e", d.error) }; return }
     if d.text.lines.len() == 0 {
-        let st = v.style(ui.Style { color: .Some(muted()), font: font(12.5, ui.FACE_REGULAR), pad: ui.Insets.all(16.0) })
+        let st = v.style(ui.Style { color: .Some(muted(s)), font: font(12.5, ui.FACE_REGULAR), pad: ui.Insets.all(16.0) })
         v.text("wait", if d.busy != 0 { "Loading..." } else if d.lines.len() > 0 { "No line has \"${d.find}\"" } else { "No log lines yet" }, st)
         return
     }
@@ -105,14 +105,14 @@ fn lines_list(s: App, mut v: ui.View<Msg>, tab: u64) {
     let n = d.text.rows.len()
     let first = std.num.min((d.text.y / LINE_H).to_u64(), n)
     let end = std.num.min(first + (s.log_h() / LINE_H).to_u64() + 2, n)
-    let clip = v.style(ui.Style { bg: .Some(rgb(0x17191c)), clip_children: true })
+    let clip = v.style(ui.Style { bg: .Some(well_bg(s)), clip_children: true })
     let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * LINE_H - d.text.y, sticky: .None, count: n }
     v.list("text", ui.Box { style: clip, h: .Fill }, at) { mut v =>
-        let plain = text_style(mut v, soft(), TEXT_PT, ui.FACE_MONO)
-        let head = text_style(mut v, tone_color(.Done), TEXT_PT, ui.FACE_MONO)
-        let bad = text_style(mut v, tone_color(.Bad), TEXT_PT, ui.FACE_MONO)
-        let good = text_style(mut v, tone_color(.Ok), TEXT_PT, ui.FACE_MONO)
-        let warn = text_style(mut v, tone_color(.Busy), TEXT_PT, ui.FACE_MONO)
+        let plain = text_style(mut v, soft(s), TEXT_PT, ui.FACE_MONO)
+        let head = text_style(mut v, tone_color(s, .Done), TEXT_PT, ui.FACE_MONO)
+        let bad = text_style(mut v, tone_color(s, .Bad), TEXT_PT, ui.FACE_MONO)
+        let good = text_style(mut v, tone_color(s, .Ok), TEXT_PT, ui.FACE_MONO)
+        let warn = text_style(mut v, tone_color(s, .Busy), TEXT_PT, ui.FACE_MONO)
         for i in first..end {
             let p = d.text.rows[i]
             let whole: view str = d.text.lines[p.line]
@@ -151,17 +151,17 @@ fn edit_pane(s: App, mut v: ui.View<Msg>, n: u64, w: f32) {
     let d: view Dock = s.docks[n]
     v.row("tools", ui.Box { h: .Fixed(DOCK_TOOLS), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         let note = if d.busy != 0 { if d.ed.lines.len() > 1 { "Saving..." } else { "Loading..." } } else if d.ed.dirty { "Not saved" } else { "" }
-        v.text("n", note, text_style(mut v, if d.ed.dirty { tone_color(.Busy) } else { muted() }, 12.0, ui.FACE_REGULAR))
+        v.text("n", note, text_style(mut v, if d.ed.dirty { tone_color(s, .Busy) } else { muted(s) }, 12.0, ui.FACE_REGULAR))
         v.spacer("s", .Fill, .Hug)
         if d.ed.dirty && d.busy == 0 {
-            pill(mut v, "what", if d.diffing { "Back to text" } else { "Changes" }, false, s.to_tab(n, .Changes))
-            pill(mut v, "back", "Revert", false, s.to_tab(n, .Edit(.Revert)))
+            pill(s, mut v, "what", if d.diffing { "Back to text" } else { "Changes" }, false, s.to_tab(n, .Changes))
+            pill(s, mut v, "back", "Revert", false, s.to_tab(n, .Edit(.Revert)))
         }
-        pill(mut v, "no", "Cancel", false, s.to_tab(n, .Close(n)))
-        pill(mut v, "yes", match d.save { .Replace => "Save  ⌘S", .Apply => "Create  ⌘S", .Helm(args) => if args[0] == "install" { "Install  ⌘S" } else { "Upgrade  ⌘S" } }, true, s.to_tab(n, .Save))
+        pill(s, mut v, "no", "Cancel", false, s.to_tab(n, .Close(n)))
+        pill(s, mut v, "yes", match d.save { .Replace => "Save  ⌘S", .Apply => "Create  ⌘S", .Helm(args) => if args[0] == "install" { "Install  ⌘S" } else { "Upgrade  ⌘S" } }, true, s.to_tab(n, .Save))
     }
-    hair(mut v, "h")
-    if !d.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => problem(mut v, "e", d.error) } }
+    hair(s, mut v, "h")
+    if !d.error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => problem(s, mut v, "e", d.error) } }
     if d.diffing { lines_list(s, mut v, n); return }
     let cell = s.text_cell()
     let e: view Editor = d.ed
@@ -172,14 +172,14 @@ fn edit_pane(s: App, mut v: ui.View<Msg>, n: u64, w: f32) {
     let col = column(e.lines[e.caret.line], e.caret.at)
     let skip = if col + 2 > across { col + 2 - across } else { 0 }
     let span = e.span()
-    let st = v.style(ui.Style { bg: .Some(rgb(0x17191c)), clip_children: true })
+    let st = v.style(ui.Style { bg: .Some(well_bg(s)), clip_children: true })
     let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * LINE_H - e.y, sticky: .None, count: e.lines.len() }
     v.list("edit", ui.Box { style: st, h: .Fill }, at) { mut v =>
-        let plain = text_style(mut v, ink(), TEXT_PT, ui.FACE_MONO)
-        let key = text_style(mut v, tone_color(.Done), TEXT_PT, ui.FACE_MONO)
-        let dim = v.style(ui.Style { color: .Some(muted()), font: ui.Font.aligned(TEXT_PT, ui.FACE_MONO, .Right), pad: ui.Insets { right: 12.0 } })
-        let mark = box_style(mut v, accent().with_alpha(0.35))
-        let bar = box_style(mut v, ink())
+        let plain = text_style(mut v, ink(s), TEXT_PT, ui.FACE_MONO)
+        let key = text_style(mut v, tone_color(s, .Done), TEXT_PT, ui.FACE_MONO)
+        let dim = v.style(ui.Style { color: .Some(muted(s)), font: ui.Font.aligned(TEXT_PT, ui.FACE_MONO, .Right), pad: ui.Insets { right: 12.0 } })
+        let mark = box_style(mut v, accent(s).with_alpha(0.35))
+        let bar = box_style(mut v, ink(s))
         for i in first..end {
             let l: view str = e.lines[i]
             let from = byte_at(l, skip)

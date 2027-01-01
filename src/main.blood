@@ -71,8 +71,9 @@ priv fn run() needs { std.sys.Host, std.os.Libc, WakeSys, std.sys.Threads, ui.Wi
         for t in tty { fds.push(t.fd) }
         running = r.next(mut s,
             { s, mut sh =>
-                sh.window_with(ui.app.MAIN, if s.at.name.is_empty() { "Bloodlens" } else { "Bloodlens: ${s.at.name}" }, ui.app.WindowSpec {
+                sh.window_with(ui.app.MAIN, if s.at.name.is_empty() { "Bloodlens" } else { "Bloodlens: ${s.display(s.at.clone())}" }, ui.app.WindowSpec {
                     kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 800.0 }, min: .Some(ui.Size { w: 860.0, h: 480.0 }), toolbar: .Unified { sidebar_w: s.left_w() }, tabbed: true }
+                    theme: if s.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
                 })
                 sh.on_change({ i => Wake.App(.Sized(i.w, i.h)) })
                 if ready >= 0 { sh.fd(ready, .Arrived) }

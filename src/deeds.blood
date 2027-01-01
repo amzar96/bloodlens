@@ -23,6 +23,8 @@ pub enum Deed {
     Promote, Abort
     /// Opens a terminal for this cluster.
     Terminal
+    /// Renames a cluster in this app only.
+    Rename
     /// Writes a new object, from a place in `CREATE`.
     Create(u64)
 }
@@ -103,6 +105,7 @@ pub fn Deed.label(d: Deed) -> str {
         .AddRepo => "Add a chart repository", .UpdateRepos => "Update chart repositories"
         .Refresh => "Refresh", .Sync => "Sync", .Promote => "Promote", .Abort => "Abort"
         .Terminal => "Open a terminal for this cluster"
+        .Rename => "Rename"
         .Create(i) => "Create ${CREATE[i].0}"
     }
 }
@@ -118,6 +121,7 @@ pub fn Deed.icon(d: Deed) -> str {
         .Upgrade => "arrow.up.circle", .Install => "square.and.arrow.down", .Rollback => "arrow.uturn.backward"
         .AddRepo => "plus", .UpdateRepos | .Refresh => "arrow.clockwise", .Sync => "arrow.triangle.2.circlepath"
         .Promote => "forward", .Abort => "backward"
+        .Rename => "tag"
         .Create(_) => "plus"
         _ => "lock.open"
     }
@@ -131,8 +135,8 @@ pub fn Deed.is_quick(d: Deed) -> bool { d is .Edit | .Shell | .Attach | .Termina
 /// Changes nothing in the cluster, so the lock doesn't matter.
 pub fn Deed.is_safe(d: Deed) -> bool { d is .Visit | .Stop }
 
-/// Changes only this Mac's own Helm settings.
-pub fn Deed.is_local(d: Deed) -> bool { d is .AddRepo | .UpdateRepos }
+/// Changes only this computer's own Helm settings or how a cluster is shown.
+pub fn Deed.is_local(d: Deed) -> bool { d is .AddRepo | .UpdateRepos | .Rename }
 
 /// Whether several objects can take it at once.
 pub fn Deed.is_bulk(d: Deed) -> bool { d is .Delete | .Kill | .Restart | .Undo | .Cordon | .Uncordon | .Suspend | .Resume | .Trigger | .Refresh | .Sync | .Promote | .Abort }
@@ -150,6 +154,7 @@ pub fn Deed.explain(d: Deed) -> str {
         .Debug => "This adds a temporary busybox container to the pod. It stays listed in the pod until the pod is replaced."
         .Trigger => "This starts one job now. The schedule stays as it is."
         .Forward => "It opens on this computer only, and closes when you lock changes, leave the cluster or quit."
+        .Rename => "This name only shows in Bloodlens. The kubeconfig and the cluster keep their own names."
         .Rollback => "Helm installs that revision again, as a new one."
         .Install => "The next step shows the chart's values. Nothing is installed before you save them."
         .AddRepo => "Helm on this computer will offer the charts of this address. Only add ones you trust: a chart can create anything you can."

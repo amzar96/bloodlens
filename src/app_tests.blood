@@ -250,22 +250,55 @@ test "the overview counts each object once as it changes" {
     let s = App {}
     s.update(.Go(at("t")))
     s.apply(.Connected { at: at("t"), ms: 1 })
-    let id = s.gauges[0].id
+    let .Some(g) = s.gauges.find_index({ g => s.kinds[g.kind].resource == "pods" }) else { assert false; return }
+    let id = s.gauges[g].id
     let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Status", wide: false }]
     s.apply(.Page { id, page: Page { cols: move cols, rows: [row("1", "a", "Running"), row("2", "b", "Pending")] }, first: true, last: true })
     s.apply(.Changes { id, items: change(.Modified, row("2", "b", "CrashLoopBackOff")) })
-    assert s.gauges[0].counts == [1, 0, 1, 0, 0]
+    assert s.gauges[g].counts == [1, 0, 1, 0, 0]
     s.apply(.Changes { id, items: change(.Deleted, row("1", "a", "Running")) })
-    assert s.gauges[0].counts == [0, 0, 1, 0, 0] && s.gauges[0].total() == 1
+    assert s.gauges[g].counts == [0, 0, 1, 0, 0] && s.gauges[g].total() == 1
+}
+
+test "the overview starts with the node count and their status" {
+    let s = App {}
+    s.update(.Go(at("t")))
+    s.apply(.Connected { at: at("t"), ms: 1 })
+    assert s.over && s.kinds[s.gauges[0].kind].resource == "nodes"
+    let id = s.gauges[0].id
+    let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Status", wide: false }]
+    let nodes: Vec<Row> = [row("1", "node-1", "Ready"), row("2", "node-2", "NotReady"), row("3", "node-3", "Ready")]
+    s.apply(.Page { id, page: Page { cols: move cols, rows: move nodes }, first: true, last: true })
+    assert s.gauges[0].total() == 3 && s.gauges[0].counts == [2, 0, 1, 0, 0]
 }
 
 test "settings survive a round trip" {
-    let kept = Settings { files: ["/k/my file"], pins: [Target { file: "/k/my file", name: "prod" }, at("dev")] }
+    let kept = Settings { files: ["/k/my file"], pins: [Target { file: "/k/my file", name: "prod" }, at("dev")], light: true }
     kept.stars.push("pods.")
     kept.sizes.push(("pods./Nominated Node", 120.0))
+    kept.aliases.push((at("prod"), "Production"))
     let back = parse_settings(print_settings(kept))
     assert back.stars == ["pods."] && back.sizes.len() == 1 && back.sizes[0].0 == "pods./Nominated Node" && back.sizes[0].1 == 120.0
-    assert back.files == ["/k/my file"] && back.pins == kept.pins
+    assert back.files == ["/k/my file"] && back.pins == kept.pins && back.light
+    assert back.aliases.len() == 1 && back.aliases[0].0 == at("prod") && back.aliases[0].1 == "Production"
+}
+
+test "the theme switch saves, restores and is offered in the palette" {
+    let s = App {}
+    assert !s.light
+    s.update(.UseTheme(true))
+    assert s.light && s.save && s.settings().light
+    s.save = false
+    s.update(.UseTheme(true))
+    assert !s.save
+    s.light = false
+    s.restore(Settings { light: true })
+    assert s.light
+    let r = ready()
+    r.update(.OpenPal(.All))
+    let at = r.hits.find_index({ h => h.label == "Use light theme" })
+    if at is .Some(i) { r.update(.PalRun(i)) }
+    assert r.light && at is .Some(_)
 }
 
 test "a cloud search adds the file it wrote and says which accounts need a sign-in" {
@@ -281,10 +314,50 @@ test "a cloud search adds the file it wrote and says which accounts need a sign-
     assert s.toast == "Found 2 clusters in the cloud"
 }
 
+test "a cluster can be renamed and unpinned from its right-click menu" {
+    let s = ready()
+    let t = at("test")
+    s.pins.push(t.clone())
+    s.update(.PinMenu(t.clone()))
+    assert s.pal is .Pins && s.display(t.clone()) == "test"
+    s.update(.Ask(.Rename))
+    assert s.ask is .Rename && s.entry == "test"
+    s.update(.Entry("Homelab"))
+    s.update(.Yes)
+    assert s.display(t.clone()) == "Homelab" && s.aliases.len() == 1 && s.save
+    assert s.settings().aliases.len() == 1
+    // An empty name goes back to the context's own name.
+    s.update(.PinMenu(t.clone())); s.update(.Ask(.Rename)); s.update(.Entry("")); s.update(.Yes)
+    assert s.display(t.clone()) == "test" && s.aliases.len() == 0
+    s.update(.PinMenu(t.clone()))
+    let off = s.hits.find_index({ h => h.label.contains("Remove") })
+    if off is .Some(i) { s.update(.PalRun(i)) }
+    assert !s.pinned(t.clone())
+}
+
+test "a renamed cluster shows its context in a change dialog" {
+    let s = App {}
+    let t = Target { file: "", name: "demo" }
+    assert s.cluster_line(t.clone()) == "demo"
+    s.aliases.push((t.clone(), "staging"))
+    assert s.display(t.clone()) == "staging" && s.cluster_line(t.clone()) == "staging (demo)"
+    let plain = Target { file: "", name: "prod" }
+    s.aliases.push((plain.clone(), "prod"))
+    assert s.cluster_line(plain) == "prod"
+}
+
+test "the warnings section folds, and a fresh page opens it again" {
+    let s = ready()
+    s.update(.FoldWarnings)
+    assert s.warn_folded
+    s.update(.Overview)
+    assert s.over && !s.warn_folded
+}
+
 test "one window takes over what another one saved" {
     let s = App {}
     s.restore(Settings { files: ["/a", "/b"], stars: ["pods."] })
-    s.adopt(Settings { files: ["/b", "/c"], pins: [at("x")], sizes: [("side", 300.0)] })
+    s.adopt(Settings { files: ["/b", "/c"], pins: [at("x")], sizes: [("side", 300.0)], light: true })
     assert s.sources.len() == 3 && s.sources[1].path == "/b" && s.sources[2].path == "/c"
-    assert s.stars.len() == 0 && s.pinned(at("x")) && s.side_w() == 300.0
+    assert s.stars.len() == 0 && s.pinned(at("x")) && s.side_w() == 300.0 && s.light
 }

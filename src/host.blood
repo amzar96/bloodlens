@@ -117,6 +117,8 @@ pub fn win_glyph(name: str) -> str {
         "backward" => "\u{E892}"
         "arrow.down.right.and.arrow.up.left" => "\u{E73F}"
         "arrow.uturn.left" => "\u{E7A7}"
+        "sun.max" => "\u{E706}"
+        "moon" => "\u{E708}"
         _ => ""
     }
 }

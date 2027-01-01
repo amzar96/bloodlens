@@ -142,7 +142,7 @@ If the connection fails, the app stays on this page and shows the cause.
 | Area | Features |
 |---|---|
 | Lists | Every kind the cluster has, custom resources too. Live updates, filter, sort, tick several rows and act on them at once |
-| Overview | CPU, memory, network, health of all workloads, recent warnings |
+| Overview | CPU, memory, network, node count and status, health of all workloads, recent warnings. Click Warnings to fold them away |
 | Details | Charts, containers, probes, conditions, events, certificates, and links to every related object |
 | Logs | All pods of a workload in one view, by time. Pick a container, find, show times, see the run before a crash, save to a file |
 | Terminals | Tabs for your own shell on this cluster, a pod, a debug container or a node |
@@ -157,6 +157,8 @@ If the connection fails, the app stays on this page and shows the cause.
 | Favorites | Right-click a kind in the sidebar to keep it at the top |
 | Details panel | It lies over the page. It closes when you open a log, a terminal or an editor |
 | Sizes | Drag the edge of the sidebar, the details panel, the tabs below or a column. Double-click an edge for its usual size. The app remembers them |
+| Appearance | Light and dark themes. Switch from the sun or moon button at the bottom of the left strip, or with ⌘K. The app remembers the choice |
+| Cluster names | Right-click a pinned cluster, the cluster in the sidebar or a cluster in the list to rename it here or pin/unpin it. The kubeconfig is not changed |
 
 - CPU and memory in tables come from metrics-server.
 - Charts of the past hour come from Prometheus. The app finds Prometheus by its usual service names.
@@ -196,7 +198,7 @@ If the connection fails, the app stays on this page and shows the cause.
 - Port forwards listen on 127.0.0.1 only. They end when the app ends.
 - A cluster terminal is your own shell. It can do all that you can do in Terminal.app or PowerShell.
 - The app hides secret values until you ask for them. It drops them when you close the panel.
-- The app keeps file paths, pinned names and sizes in `~/Library/Application Support/Bloodlens/settings.tsv`.
+- The app keeps file paths, pinned names, cluster names you set, sizes and the theme in `~/Library/Application Support/Bloodlens/settings.tsv`.
   On Windows, the file is `%APPDATA%\Bloodlens\settings.tsv`.
   It does not change your kubeconfig.
 - **Find in cloud** only reads from the cloud. It writes the results to `clouds` in the same folder. Only you can read them.
@@ -205,7 +207,7 @@ If the connection fails, the app stays on this page and shows the cause.
 
 ## Limits
 
-- These features are not in the app: extensions, AI chat, cost figures, team accounts, a light theme.
+- These features are not in the app: extensions, AI chat, cost figures, team accounts.
 - We tested Argo CD, Flux, KEDA and External Secrets with sample objects only. We did not use the real controllers.
 - We did not test Argo Rollouts and Karpenter.
 - We tested **Find in cloud** with the real `aws` tool and a fake server. We did not test the real `az` and `gcloud`.
