@@ -26,25 +26,39 @@ Blood is pre-alpha, and its maker says not to use it in production. Use test clu
 
 ## Downloads
 
-### Homebrew
+### Install with Homebrew
 
 ```sh
 brew install --cask laksamanakeris/tap/bloodlens
 ```
 
-This also installs `kubectl` if it is not there. For a new version, run `brew upgrade --cask bloodlens`.
-At the first start, macOS blocks the app. Read [Open Bloodlens for the first time](docs/first-start.md).
+This also installs `kubectl` if it is not there. Then do the steps in [After you install](#after-you-install).
 
-### Zip file
+| To | Run |
+|---|---|
+| Update | `brew upgrade --cask bloodlens` |
+| Remove the app | `brew uninstall --cask bloodlens` |
+| Remove the app and its settings | `brew uninstall --zap --cask bloodlens` |
+
+### Install from the zip file
 
 1. Download `Bloodlens-macos-arm64.zip` from the [latest release](https://github.com/laksamanakeris/bloodlens/releases/latest).
-2. Open the zip, and move `Bloodlens` to the `Applications` folder.
-3. Open `Bloodlens`. macOS blocks it, because the app has no Apple Developer signature.
-4. Open **System Settings**, then **Privacy & Security**. Click **Open Anyway** next to the message about Bloodlens.
+2. To check the file, run `shasum -a 256 Bloodlens-macos-arm64.zip`. Compare the result with the SHA-256 on the release page.
+3. Open the zip, and move `Bloodlens` to the `Applications` folder.
+4. Do the steps in [After you install](#after-you-install).
 
-For all the steps, read [Open Bloodlens for the first time](docs/first-start.md).
-macOS may ask for this again after an update.
-Each release shows the SHA-256 of its zip. To compare it, run `shasum -a 256 Bloodlens-macos-arm64.zip`.
+### After you install
+
+macOS blocks the first start, because the app has no Apple Developer signature.
+
+1. Open **Bloodlens** from the `Applications` folder. macOS shows a warning. Click **Done**.
+2. Open **System Settings**, then **Privacy & Security**. Scroll down to **Security**.
+3. Click **Open Anyway** next to the message about Bloodlens.
+4. Bloodlens opens and shows the clusters in your kubeconfig. Click a cluster to connect.
+5. The cluster starts read-only. To make changes, click **Read-only** at the bottom right, and confirm.
+
+For pictures and more help, read [Open Bloodlens for the first time](docs/first-start.md).
+macOS may block the app again after an update. If it does, do steps 1 to 3 again.
 
 ## Comparison
 
