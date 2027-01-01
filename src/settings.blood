@@ -1,8 +1,9 @@
 /// What the app remembers between runs: which kubeconfig files to show and which clusters are
-/// pinned, the favorite kinds, and the sizes of panels and columns. Paths and names only, never a credential.
+/// pinned, the favorite kinds, the sizes of panels and columns, and the order of table columns.
+/// Paths and names only, never a credential.
 namespace bloodlens
 
-pub struct Settings { files: Vec<str> = [], pins: Vec<Target> = [], stars: Vec<str> = [], sizes: Vec<(str, f32)> = [], aliases: Vec<(Target, str)> = [], light: bool = false }
+pub struct Settings { files: Vec<str> = [], pins: Vec<Target> = [], stars: Vec<str> = [], sizes: Vec<(str, f32)> = [], orders: Vec<(str, Vec<str>)> = [], aliases: Vec<(Target, str)> = [], light: bool = false }
 
 /// One tab-separated entry per line. Unknown lines are skipped, so an older app can read a newer file.
 pub fn parse_settings(text: str) -> Settings {
@@ -14,6 +15,11 @@ pub fn parse_settings(text: str) -> Settings {
         if f.len() == 3 && f[0] == "size" { let n = std.num.parse_u64(f[2]) ?? 0; if n > 0 && n < 10_000 { out.sizes.push((f[1].clone(), n.to_f32())) } }
         if f.len() == 3 && f[0] == "pin" { out.pins.push(Target { file: f[1].clone(), name: f[2].clone() }) }
         if f.len() == 4 && f[0] == "alias" && !f[3].is_empty() { out.aliases.push((Target { file: f[1].clone(), name: f[2].clone() }, f[3].clone())) }
+        if f.len() >= 3 && f[0] == "order" && !f[1].is_empty() {
+            let names: Vec<str> = []
+            for i in 2..f.len() { if !f[i].is_empty() { names.push(f[i].clone()) } }
+            if names.len() > 0 { out.orders.push((f[1].clone(), move names)) }
+        }
         if f.len() == 2 && f[0] == "theme" { out.light = f[1] == "light" }
     }
     out
@@ -28,6 +34,16 @@ pub fn print_settings(s: Settings) -> str {
     for p in s.pins { if plain(p.file) && plain(p.name) { out.push("pin\t${p.file}\t${p.name}\n") } }
     for k in s.stars { if plain(k) { out.push("star\t$k\n") } }
     for z in s.sizes { if plain(z.0) { out.push("size\t${z.0}\t${std.num.max(z.1, 0.0).to_u64()}\n") } }
+    for (k, names) in s.orders {
+        if !plain(k) || names.is_empty() { continue }
+        let ok = true
+        let line = "order\t$k"
+        for n in names {
+            if n.is_empty() || !plain(n) { ok = false; break }
+            line.push("\t"); line.push(n)
+        }
+        if ok { out.push("$line\n") }
+    }
     for (t, name) in s.aliases { if plain(t.file) && plain(t.name) && plain(name) && !name.is_empty() { out.push("alias\t${t.file}\t${t.name}\t$name\n") } }
     out.push("theme\t${if s.light { "light" } else { "dark" }}\n")
     out

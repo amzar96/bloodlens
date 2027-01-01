@@ -277,9 +277,11 @@ test "settings survive a round trip" {
     let kept = Settings { files: ["/k/my file"], pins: [Target { file: "/k/my file", name: "prod" }, at("dev")], light: true }
     kept.stars.push("pods.")
     kept.sizes.push(("pods./Nominated Node", 120.0))
+    kept.orders.push(("pods.", ["Name", "Namespace", "Status"]))
     kept.aliases.push((at("prod"), "Production"))
     let back = parse_settings(print_settings(kept))
     assert back.stars == ["pods."] && back.sizes.len() == 1 && back.sizes[0].0 == "pods./Nominated Node" && back.sizes[0].1 == 120.0
+    assert back.orders.len() == 1 && back.orders[0].0 == "pods." && back.orders[0].1 == ["Name", "Namespace", "Status"]
     assert back.files == ["/k/my file"] && back.pins == kept.pins && back.light
     assert back.aliases.len() == 1 && back.aliases[0].0 == at("prod") && back.aliases[0].1 == "Production"
 }
@@ -353,6 +355,55 @@ test "the warnings section folds, and a fresh page opens it again" {
     assert s.warn_folded
     s.update(.Overview)
     assert s.over && !s.warn_folded
+}
+
+test "the sidebar kind menu offers actions instead of pinning on right click" {
+    let s = ready()
+    s.update(.KindMenu(0, 240.0, 180.0))
+    assert s.menu is .Some(_) && !s.starred(0)
+    if s.menu is .Some(c) { assert c.kind == 0 && c.x == 240.0 && c.y == 180.0 } else { assert false }
+    s.update(.CopyKind(0))
+    assert s.menu is .None && s.clip == "Pods" && s.toast.starts_with("Copied")
+    s.update(.KindMenu(0, 240.0, 180.0))
+    s.update(.Star(0))
+    assert s.starred(0) && s.menu is .None
+    s.update(.KindMenu(0, 240.0, 180.0))
+    s.update(.Back)
+    assert s.menu is .None
+}
+
+test "collapse all and expand all fold every sidebar section" {
+    let s = ready()
+    s.update(.FoldAll(true))
+    for n in 0..SECTIONS.len() { assert s.folded[n] }
+    s.update(.FoldAll(false))
+    for n in 0..SECTIONS.len() { assert !s.folded[n] }
+}
+
+test "a table column can be dragged to a new place and the order is remembered" {
+    let s = ready()
+    assert s.order == [0u64, NS_COL, 1u64]
+    s.update(.ColDragStart(0, 300.0))
+    s.update(.ColDragMove(0, 1100.0))
+    assert s.order == [NS_COL, 1u64, 0u64]
+    s.update(.ColDragEnd(0))
+    assert s.menu is .None && s.sort is .None
+    let out = s.settings()
+    assert out.orders.len() == 1 && out.orders[0].0 == "pods." && out.orders[0].1 == ["Namespace", "Status", "Name"]
+    // A new page keeps the saved order.
+    let cols: Vec<Col> = [Col { name: "Name", wide: false }, Col { name: "Status", wide: false }]
+    s.apply(.Page { id: s.table, page: Page { cols, rows: [] }, first: true, last: true })
+    assert s.order == [NS_COL, 1u64, 0u64]
+    // Clicking a header without dragging still sorts by it.
+    s.update(.ColDragStart(1, 300.0))
+    s.update(.ColDragEnd(1))
+    assert s.sort == .Some(1)
+    // Cancelling a drag puts the order back.
+    let before = s.order.clone()
+    s.update(.ColDragStart(0, 300.0))
+    s.update(.ColDragMove(0, 1100.0))
+    s.update(.ColDragCancel)
+    assert s.order == before && s.col_drag is .None
 }
 
 test "one window takes over what another one saved" {
