@@ -1,0 +1,125 @@
+/// Finds Kubernetes clusters in the user's cloud accounts, with the sign-ins that `aws`, `az` and
+/// `gcloud` already have. It only reads from the cloud. What it finds goes into kubeconfig files of
+/// the app's own, never into the user's.
+namespace bloodlens
+
+pub const CLOUDS: [(str, str); 3] = [("aws", "AWS"), ("azure", "Azure"), ("google", "Google Cloud")]
+
+/// Prints `ok <how many> <file>`, `bad <place> <why>` or `none`, with tabs between.
+/// Each cluster gets a file of its own first, since these tools can't write one file at the same time.
+/// ponytail: AWS looks only in each profile's own region; loop over `ec2 describe-regions` if clusters are missed.
+pub const CLOUD_SH: str = r#"umask 077; export LC_ALL=C AWS_PAGER= AWS_EC2_METADATA_DISABLED=true
+tab=$(printf '\t')
+d="${BLOODLENS_HOME:-$HOME/Library/Application Support/Bloodlens}/clouds"
+case $1 in
+aws) tool=aws
+  places() { aws configure list-profiles; }
+  region() { r=$(aws configure get region --profile "$1"); [ -n "$r" ] || r=${AWS_REGION:-$AWS_DEFAULT_REGION}; }
+  clusters() { region "$1"; [ -n "$r" ] || { echo "it has no region. Set one with: aws configure set region <region> --profile $1" >&2; return 1; }
+    aws eks list-clusters --profile "$1" --region "$r" --cli-connect-timeout 10 --cli-read-timeout 20 --query 'clusters[].[@]' --output text; }
+  save() { region "$1"; aws eks update-kubeconfig --profile "$1" --region "$r" --name "$2" --alias "$1/$2" --user-alias "$1/$2" --kubeconfig "$4"; } ;;
+azure) tool=az
+  places() { az account list --query '[].[id]' -o tsv; }
+  clusters() { az aks list --subscription "$1" --query '[].[name,resourceGroup]' -o tsv; }
+  save() { az aks get-credentials --subscription "$1" --name "$2" --resource-group "$3" --context "$3/$2" --file "$4" --overwrite-existing &&
+    if command -v kubelogin; then kubelogin convert-kubeconfig -l azurecli --kubeconfig "$4"; fi; } ;;
+google) tool=gcloud
+  places() { gcloud projects list --quiet --format='value(projectId)'; }
+  clusters() { gcloud container clusters list --quiet --project "$1" --format='value(name,location)'; }
+  save() { KUBECONFIG="$4" gcloud container clusters get-credentials "$2" --quiet --location "$3" --project "$1"; } ;;
+*) exit 2 ;;
+esac
+command -v $tool >/dev/null || { echo none; exit 0; }
+mkdir -p "$d" && t=$(mktemp -d "$d/.find.XXXXXX") || exit 1
+trap 'rm -rf "$t"' EXIT
+say_bad() { printf 'bad\t%s\t%s\n' "$1" "$(grep -v '^ *$' "$2" | tail -1 | tr '\t' ' ')" >> "$t/bad.$3"; }
+look() {
+  clusters "$1" > "$t/list.$2" 2> "$t/err.$2" < /dev/null || {
+    # A project that never used Kubernetes has no clusters, which is no error.
+    grep -q 'SERVICE_DISABLED\|has not been used' "$t/err.$2" || say_bad "$1" "$t/err.$2" "$2"; return; }
+  n=0
+  while IFS=$tab read -r name more; do
+    [ -n "$name" ] || continue
+    n=$((n + 1))
+    save "$1" "$name" "$more" "$t/k.$2.$n" > /dev/null 2> "$t/err.$2" < /dev/null || { rm -f "$t/k.$2.$n"; say_bad "$1/$name" "$t/err.$2" "$2"; }
+  done < "$t/list.$2"
+}
+places > "$t/places" 2> "$t/err" < /dev/null || { say_bad "$tool" "$t/err" 0; cat "$t/bad.0"; exit 0; }
+i=0
+while IFS= read -r p; do
+  [ -n "$p" ] || continue
+  i=$((i + 1)); look "$p" $i &
+  [ $((i % 6)) -ne 0 ] || wait
+done < "$t/places"
+wait
+set --
+for f in "$t"/k.*; do [ -f "$f" ] && set -- "$@" "$f"; done
+found=$#; out="$d/$tool.yaml"; all=
+for f in "$@"; do all="$all:$f"; done
+# When a place couldn't be read, the clusters it had before stay.
+if ls "$t"/bad.* > /dev/null 2>&1; then cat "$t"/bad.*; [ -f "$out" ] && all="$all:$out"; fi
+if [ $found -gt 0 ]; then KUBECONFIG="${all#:}" kubectl config view --raw --flatten > "$t/all" && mv "$t/all" "$out" || exit 1; fi
+printf 'ok\t%s\t%s\n' $found "$out"
+"#
+
+/// What one search found. `missing` means that the cloud's tool isn't installed.
+pub struct Found { count: u64 = 0, file: str = "", missing: bool = false, bad: Vec<(str, str)> = [] }
+
+pub fn parse_found(out: str) -> Found {
+    let f = Found {}
+    for l in out.lines() {
+        let p = l.split("\t")
+        if l == "none" { f.missing = true }
+        else if p.len() == 3 && p[0] == "ok" { f.count = std.num.parse_u64(p[1]) ?? 0; f.file = p[2].clone() }
+        else if p.len() == 3 && p[0] == "bad" { f.bad.push((p[1].clone(), p[2].clone())) }
+    }
+    f
+}
+
+/// What to do about the places that couldn't be read. Empty when there are none.
+pub fn cloud_help(cloud: str, bad: Vec<(str, str)>) -> str {
+    let signin: Vec<str> = []
+    let other: Vec<str> = []
+    for b in bad {
+        let w = lower(b.1)
+        if ["expired", "sso", "login", "log in", "credentials", "token"].find_index({ x => w.contains(x) }) is .Some(_) { signin.push(b.0.clone()) }
+        else { other.push("${b.0}: ${b.1}") }
+    }
+    let out: Vec<str> = []
+    if signin.len() > 0 {
+        let how = match cloud { "aws" => "aws sso login --profile <name>", "azure" => "az login", _ => "gcloud auth login" }
+        out.push("Sign in again with \"$how\", then search once more: ${std.text.join(signin, ", ")}")
+    }
+    for n in 0..std.num.min(other.len(), 4) { out.push(other[n].clone()) }
+    if other.len() > 4 { out.push("and ${other.len() - 4} more") }
+    std.text.join(out, "\n")
+}
+
+fn App.find_clouds(mut s: App) {
+    if s.seeking.len() > 0 { return }
+    s.cloud_note = ""; s.cloud_count = 0; s.cloud_none = 0
+    for c in CLOUDS {
+        let id = s.id()
+        s.seeking.push((id, c.0.clone()))
+        s.out.push(.Clouds { id, cloud: c.0.clone() })
+    }
+}
+
+/// True when `id` was a search of a cloud.
+fn App.cloud_ran(mut s: App, id: u64, ok: bool, out: str) -> bool {
+    let .Some(i) = s.seeking.find_index({ x => x.0 == id }) else { return false }
+    let (_, cloud) = s.seeking[i].clone()
+    s.seeking.retain({ x => x.0 != id })
+    let name = CLOUDS[CLOUDS.find_index({ c => c.0 == cloud }) ?? 0].1
+    let f = parse_found(out)
+    let why = if ok { cloud_help(cloud, f.bad) } else { out.clone() }
+    if !why.is_empty() { s.cloud_note = "${s.cloud_note}\n$name: $why".trim().clone() }
+    s.cloud_count += f.count
+    if f.missing { s.cloud_none += 1 }
+    if f.count > 0 { s.update(.Added([f.file.clone()])) }
+    if s.seeking.len() == 0 {
+        if s.cloud_none == CLOUDS.len() { s.cloud_note = "To find clusters in a cloud, install its tool and sign in: aws, az or gcloud." }
+        else { s.say("Found ${s.cloud_count} ${if s.cloud_count == 1 { "cluster" } else { "clusters" }} in the cloud", false) }
+    }
+    true
+}

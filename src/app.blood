@@ -56,6 +56,7 @@ pub enum Msg {
     /// Asks for kubeconfig files to add.
     AddFiles
     Added(Vec<str>)
+    FindClouds
     RemoveFile(u64)
     Reload
     Pin(Target)
@@ -200,6 +201,11 @@ pub struct App {
 
     phase: Phase = .Picking
     sources: Vec<Source> = [Source {}]
+    /// Searches of a cloud that still run, and what went wrong in the last ones.
+    seeking: Vec<(u64, str)> = []
+    cloud_note: str = ""
+    cloud_count: u64 = 0
+    cloud_none: u64 = 0
     pins: Vec<Target> = []
     /// Favorite kinds, each as `resource.group`.
     stars: Vec<str> = []
@@ -1000,7 +1006,7 @@ pub fn App.apply(mut s: App, move ev: Ev) {
             s.list_forwards()
         }
         .Ran { id, ok, out } => if id == s.cert_id { if ok { s.cert = parse_cert(out) } }
-            else if s.helm_text(id, ok, out) { () }
+            else if s.helm_text(id, ok, out) || s.cloud_ran(id, ok, out) { () }
             else if id == s.repo_id && ok && !s.over && s.kinds[s.kind].resource == "charts" { s.say(short(out), false); s.load() }
             else if !s.dock_ran(id, ok, out) { s.say(short(out), !ok) }
     }
@@ -1167,6 +1173,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.pick = 0
             s.save = true
         }
+        .FindClouds => s.find_clouds()
         // Only the app's own list changes: the file on disk is never touched.
         .RemoveFile(i) => if i > 0 && i < s.sources.len() {
             let gone = s.sources[i].path.clone()

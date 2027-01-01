@@ -88,6 +88,7 @@ fn keys(s: App, mut v: ui.View<Msg>) {
     if s.at_home() {
         v.key(.Char { ch: '/' }, none, .FocusFilter)
         v.key(.Char { ch: 'o' }, cmd, .AddFiles)
+        v.key(.Char { ch: 'l' }, cmd, .FindClouds)
         v.key(.Down, none, .PickMove(1)); v.key(.Up, none, .PickMove(-1)); v.key(.Enter, none, .Connect)
         return
     }
@@ -302,10 +303,12 @@ fn home(s: App, mut v: ui.View<Msg>) {
                 v.on_key(.Up, ui.Mods {}, .PickMove(-1))
                 v.on_key(.Enter, ui.Mods {}, .Connect)
                 tool(mut v, "again", "arrow.clockwise", "Read the files again", soft(), .Reload)
+                chip(mut v, "cloud", "cloud", if s.seeking.len() > 0 { "Looking..." } else { "Find in cloud" }, false, .FindClouds)
                 chip(mut v, "add", "plus", "Add kubeconfig", true, .AddFiles)
             }
             hair(mut v, "h1")
             if !s.ctx_error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", s.ctx_error) } }
+            if !s.cloud_note.is_empty() { v.col("note", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", s.cloud_note) } }
             for f in s.sources { if !f.error.is_empty() { v.col("file", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", "Couldn't read ${file_name(f.path)}. ${f.error}") }; break } }
             let total = std.num.max(v.width() - s.left_w(), 300.0)
             let file_w: f32 = std.num.min(total * 0.22, 220.0)
@@ -612,7 +615,7 @@ fn table(s: App, mut v: ui.View<Msg>, w: f32) {
             let mark = if !on { "" } else if s.desc { " ↓" } else { " ↑" }
             let label = cut(mut v, "${s.cols[c].name}$mark", ws[c] - 12.0, hf)
             v.col_ix(c, ui.Box { w: .Fixed(ws[c]), h: .Fixed(22.0) }) { mut v => v.button_box("b", label, .Fill, .Fill, st, .Sort(c)) }
-            if c == 0 && ns_w > 0.0 { v.text_box("ns", "Namespace", .Fixed(ns_w), .Hug, plain) }
+            if c == 0 && ns_w > 0.0 { v.text_box("ns", cut(mut v, "Namespace", ns_w - 12.0, hf), .Fixed(ns_w), .Hug, plain) }
         }
     }
     hair(mut v, "h2")

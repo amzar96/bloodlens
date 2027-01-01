@@ -267,3 +267,16 @@ test "settings survive a round trip" {
     assert back.stars == ["pods."] && back.sizes.len() == 1 && back.sizes[0].0 == "pods./Nominated Node" && back.sizes[0].1 == 120.0
     assert back.files == ["/k/my file"] && back.pins == kept.pins
 }
+
+test "a cloud search adds the file it wrote and says which accounts need a sign-in" {
+    let s = App {}
+    s.update(.FindClouds); s.update(.FindClouds)
+    assert s.seeking.len() == 3
+    let (aws, az, google) = (s.seeking[0].0, s.seeking[1].0, s.seeking[2].0)
+    s.apply(.Ran { id: aws, ok: true, out: "bad\tprod\tError loading SSO Token: Token for x has expired\nbad\tops\tAccess denied\nok\t2\t/a b/aws.yaml\n" })
+    s.apply(.Ran { id: az, ok: true, out: "none\n" })
+    s.apply(.Ran { id: google, ok: true, out: "none\n" })
+    assert s.seeking.len() == 0 && s.sources[1].path == "/a b/aws.yaml"
+    assert s.cloud_note.contains("aws sso login") && s.cloud_note.contains("once more: prod\nops: Access denied")
+    assert s.toast == "Found 2 clusters in the cloud"
+}
