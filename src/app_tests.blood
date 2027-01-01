@@ -260,12 +260,32 @@ test "the overview counts each object once as it changes" {
 }
 
 test "settings survive a round trip" {
-    let kept = Settings { files: ["/k/my file"], pins: [Target { file: "/k/my file", name: "prod" }, at("dev")] }
+    let kept = Settings { files: ["/k/my file"], pins: [Target { file: "/k/my file", name: "prod" }, at("dev")], light: true }
     kept.stars.push("pods.")
     kept.sizes.push(("pods./Nominated Node", 120.0))
+    kept.aliases.push((at("prod"), "Production"))
     let back = parse_settings(print_settings(kept))
     assert back.stars == ["pods."] && back.sizes.len() == 1 && back.sizes[0].0 == "pods./Nominated Node" && back.sizes[0].1 == 120.0
-    assert back.files == ["/k/my file"] && back.pins == kept.pins
+    assert back.files == ["/k/my file"] && back.pins == kept.pins && back.light
+    assert back.aliases.len() == 1 && back.aliases[0].0 == at("prod") && back.aliases[0].1 == "Production"
+}
+
+test "the theme switch saves, restores and is offered in the palette" {
+    let s = App {}
+    assert !s.light
+    s.update(.UseTheme(true))
+    assert s.light && s.save && s.settings().light
+    s.save = false
+    s.update(.UseTheme(true))
+    assert !s.save
+    s.light = false
+    s.restore(Settings { light: true })
+    assert s.light
+    let r = ready()
+    r.update(.OpenPal(.All))
+    let at = r.hits.find_index({ h => h.label == "Use light theme" })
+    if at is .Some(i) { r.update(.PalRun(i)) }
+    assert r.light && at is .Some(_)
 }
 
 test "a cloud search adds the file it wrote and says which accounts need a sign-in" {
@@ -281,10 +301,39 @@ test "a cloud search adds the file it wrote and says which accounts need a sign-
     assert s.toast == "Found 2 clusters in the cloud"
 }
 
+test "a cluster can be renamed and unpinned from its right-click menu" {
+    let s = ready()
+    let t = at("test")
+    s.pins.push(t.clone())
+    s.update(.PinMenu(t.clone()))
+    assert s.pal is .Pins && s.display(t.clone()) == "test"
+    s.update(.Ask(.Rename))
+    assert s.ask is .Rename && s.entry == "test"
+    s.update(.Entry("Homelab"))
+    s.update(.Yes)
+    assert s.display(t.clone()) == "Homelab" && s.aliases.len() == 1 && s.save
+    assert s.settings().aliases.len() == 1
+    // An empty name goes back to the context's own name.
+    s.update(.PinMenu(t.clone())); s.update(.Ask(.Rename)); s.update(.Entry("")); s.update(.Yes)
+    assert s.display(t.clone()) == "test" && s.aliases.len() == 0
+    s.update(.PinMenu(t.clone()))
+    let off = s.hits.find_index({ h => h.label.contains("Remove") })
+    if off is .Some(i) { s.update(.PalRun(i)) }
+    assert !s.pinned(t.clone())
+}
+
+test "the warnings section folds, and a fresh page opens it again" {
+    let s = ready()
+    s.update(.FoldWarnings)
+    assert s.warn_folded
+    s.update(.Overview)
+    assert s.over && !s.warn_folded
+}
+
 test "one window takes over what another one saved" {
     let s = App {}
     s.restore(Settings { files: ["/a", "/b"], stars: ["pods."] })
-    s.adopt(Settings { files: ["/b", "/c"], pins: [at("x")], sizes: [("side", 300.0)] })
+    s.adopt(Settings { files: ["/b", "/c"], pins: [at("x")], sizes: [("side", 300.0)], light: true })
     assert s.sources.len() == 3 && s.sources[1].path == "/b" && s.sources[2].path == "/c"
-    assert s.stars.len() == 0 && s.pinned(at("x")) && s.side_w() == 300.0
+    assert s.stars.len() == 0 && s.pinned(at("x")) && s.side_w() == 300.0 && s.light
 }

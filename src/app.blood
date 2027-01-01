@@ -34,7 +34,7 @@ pub enum Phase { Picking, Connecting, Connected }
 pub enum Tab { Overview, Yaml, Values }
 
 @derive(Copy, Eq, Show)
-pub enum Pal { Closed, All, Namespaces, Contexts, Actions }
+pub enum Pal { Closed, All, Namespaces, Contexts, Actions, Pins }
 
 pub enum Msg {
     Tick
@@ -66,8 +66,12 @@ pub enum Msg {
     Overview
     Kind(u64)
     Fold(u64)
+    FoldWarnings
     Filter(str)
+    FilterFocus(bool)
     FocusFilter
+    /// Opens the actions for one pinned cluster.
+    PinMenu(Target)
     Sort(u64)
     /// Down is positive. Blood has already applied the Mac's own scroll direction setting.
     Wheel(f32)
@@ -127,6 +131,7 @@ pub enum Msg {
     Replicas(i64)
     Yes
     Lock
+    UseTheme(bool)
     Quit
 }
 
@@ -219,9 +224,13 @@ pub struct App {
     pins: Vec<Target> = []
     /// Favorite kinds, each as `resource.group`.
     stars: Vec<str> = []
+    /// Names shown in place of a cluster's context name. Only this Mac shows them.
+    aliases: Vec<(Target, str)> = []
     /// What the user dragged to another size, in points: `side`, `panel`, `dock`, and `pods./Name`
     /// for a column.
     sizes: Map<str, f32> = Map.new()
+    /// True for the light palette; false keeps the dark one.
+    light: bool = false
     /// The edge under the pointer, and the one being dragged.
     edge: str = ""
     grab: str = ""
@@ -246,6 +255,7 @@ pub struct App {
     /// The overview shows instead of a table.
     over: bool = false
     gauges: Vec<Gauge> = []
+    warn_folded: bool = false
     warns_id: u64 = 0
     warn_cols: Vec<Col> = []
     /// Newest last.
@@ -269,6 +279,7 @@ pub struct App {
     left: u64 = 0
     error: str = ""
     filter: str = ""
+    filter_focused: bool = false
     sort: Option<u64> = .None
     desc: bool = false
     y: f32 = 0.0
@@ -292,6 +303,9 @@ pub struct App {
     query: str = ""
     hits: Vec<Hit> = []
     pal_sel: u64 = 0
+    /// The cluster whose pin menu is open, and the one being renamed.
+    pin_at: Target = Target {}
+    renaming: Target = Target {}
 
     details: Details = Details {}
     details_id: u64 = 0
@@ -401,12 +415,18 @@ pub fn App.clusters(s: App) -> Vec<(u64, u64)> {
         if s.only is .Some(o) { if o != f { continue } }
         for i in 0..s.sources[f].items.len() {
             let c = s.sources[f].items[i].clone()
-            if want.is_empty() || lower("${c.name} ${c.server}").contains(want) { out.push((f, i)) }
+            let shown = s.display(s.target((f, i)))
+            if want.is_empty() || lower("${c.name} $shown ${c.server}").contains(want) { out.push((f, i)) }
         }
     }
     out
 }
 pub fn App.target(s: App, at: (u64, u64)) -> Target { Target { file: s.sources[at.0].path.clone(), name: s.sources[at.0].items[at.1].name.clone() } }
+/// The name shown for a cluster: its alias when it has one, else its context name.
+pub fn App.display(s: App, t: Target) -> str {
+    for p in s.aliases { if p.0 == t { return p.1.clone() } }
+    t.name.clone()
+}
 pub fn App.starred(s: App, i: u64) -> bool { let k = s.kinds[i].star(); s.stars.find_index({ x => x == k }) is .Some(_) }
 
 pub fn App.pinned(s: App, t: Target) -> bool { s.pins.find_index({ p => p == t }) is .Some(_) }
@@ -423,8 +443,10 @@ priv fn App.read_source(mut s: App, i: u64) {
 
 /// Starts from what was remembered, and asks for every file's clusters.
 pub fn App.restore(mut s: App, move kept: Settings) {
+    s.light = kept.light
     s.pins = kept.pins.clone()
     s.stars = kept.stars.clone()
+    s.aliases = kept.aliases.clone()
     for z in kept.sizes { let _ = s.sizes.insert(z.0.clone(), z.1) }
     for f in kept.files { s.sources.push(Source { path: f.clone() }) }
     for i in 0..s.sources.len() { s.read_source(i) }
@@ -438,13 +460,15 @@ pub fn App.adopt(mut s: App, move kept: Settings) {
     for f in kept.files { if s.sources.find_index({ x => x.path == f }) is .None { s.sources.push(Source { path: f.clone() }); s.read_source(s.sources.len() - 1) } }
     s.pins = kept.pins.clone()
     s.stars = kept.stars.clone()
+    s.aliases = kept.aliases.clone()
+    s.light = kept.light
     s.sizes = Map.new()
     for z in kept.sizes { let _ = s.sizes.insert(z.0.clone(), z.1) }
     s.update(.Sized(s.w, s.h))
 }
 
 pub fn App.settings(s: App) -> Settings {
-    let out = Settings { pins: s.pins.clone(), stars: s.stars.clone() }
+    let out = Settings { pins: s.pins.clone(), stars: s.stars.clone(), aliases: s.aliases.clone(), light: s.light }
     for f in s.sources { if !f.path.is_empty() { out.files.push(f.path.clone()) } }
     for (k, w) in s.sizes.entries() { out.sizes.push((k.clone(), w)) }
     out
@@ -481,6 +505,8 @@ pub fn App.say(mut s: App, text: str, bad: bool) {
 
 /// Fetches what the page shows: the overview, or the current kind's table.
 priv fn App.load(mut s: App) {
+    s.warn_folded = false
+    s.filter_focused = false
     if s.table != 0 { s.out.push(.Stop { id: s.table }) }
     s.table = 0
     for g in s.gauges { s.out.push(.Stop { id: g.id }) }
@@ -1082,13 +1108,19 @@ priv fn event_line(cols: Vec<Col>, r: Row) -> str {
 
 priv fn App.find(mut s: App) {
     let all: Vec<Hit> = []
-    if s.pal is .Contexts {
+    if s.pal is .Pins {
+        let t = s.pin_at.clone()
+        let name = s.display(t.clone())
+        all.push(Hit { label: "Rename $name...", hint: "This Mac only", act: .Ask(.Rename) })
+        all.push(Hit { label: if s.pinned(t.clone()) { "Remove $name from the left rail" } else { "Pin $name to the left rail" }, hint: "Left rail", act: .Pin(t.clone()) })
+    } else if s.pal is .Contexts {
         for f in 0..s.sources.len() { for i in 0..s.sources[f].items.len() {
             let c = s.sources[f].items[i].clone()
-            all.push(Hit { label: c.name.clone(), hint: c.server.clone(), act: .Go(s.target((f, i))) })
+            let t = s.target((f, i))
+            all.push(Hit { label: s.display(t.clone()), hint: c.server.clone(), act: .Go(t) })
         } }
         all.push(Hit { label: "Show all clusters", hint: "⌘[", act: .Home })
-        all.push(Hit { label: "Disconnect", hint: s.at.name.clone(), act: .Leave })
+        all.push(Hit { label: "Disconnect", hint: s.display(s.at.clone()), act: .Leave })
     } else {
         if s.pal is .All || s.pal is .Actions {
             if s.selected() is .Some(r) {
@@ -1137,6 +1169,7 @@ priv fn App.find(mut s: App) {
                 all.push(Hit { label: "Show what you changed in the editor", hint: "Editor", act: .Dock(.Changes) })
                 all.push(Hit { label: "Revert the editor", hint: "Editor", act: .Dock(.Edit(.Revert)) })
             } }
+            all.push(Hit { label: if s.light { "Use dark theme" } else { "Use light theme" }, hint: "Appearance", act: .UseTheme(!s.light) })
             all.push(Hit { label: "New window", hint: "⇧⌘N", act: .NewWindow })
             if s.docks.len() > 1 { all.push(Hit { label: if s.split.len() > 0 { "Show one tab" } else { "Show two tabs side by side" }, hint: "⌘D", act: .Dock(.Split) }) }
             all.push(Hit { label: "Switch cluster", hint: "⌘O", act: .OpenPal(.Contexts) })
@@ -1269,13 +1302,25 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.save = true
         }
         .Fold(n) => s.folded[n] = !s.folded[n]
+        .FoldWarnings => s.warn_folded = !s.warn_folded
         .Namespace(n) => {
             s.pal = .Closed; s.focus = .Clear
             if s.ns != n { s.ns = move n; s.load() }
         }
 
         .Filter(f) => { s.filter = move f; s.y = 0.0; s.arrange() }
+        .FilterFocus(on) => s.filter_focused = on
         .FocusFilter => s.focus = if s.at_home() { .Clusters } else { .Filter }
+        .PinMenu(t) => {
+            s.pin_at = move t
+            s.renaming = s.pin_at.clone()
+            s.entry = s.display(s.pin_at.clone())
+            s.query = ""
+            s.pal = .Pins
+            s.ask = .None
+            s.focus = .Palette
+            s.find()
+        }
         .Sort(c) => {
             if s.sort == .Some(c) { if s.desc { s.sort = .None; s.desc = false } else { s.desc = true } }
             else { s.sort = .Some(c); s.desc = false }
@@ -1396,6 +1441,10 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.focus = .Clear
             s.after = .None
             if a is .Unlock { s.ask = a; return }
+            if a is .Rename {
+                if s.renaming.name.is_empty() { return }
+                s.ask = a; s.focus = .Entry; return
+            }
             if a is .AddRepo { s.entry = "" }
             if a is .Install && s.want_chart != (if s.selected() is .Some(i) { s.rows[i].name.clone() } else { "" }) {
                 // From the menu: the version that the list shows.
@@ -1403,7 +1452,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
                 s.update(.Chart(s.rows[i].name.clone(), named(s.cols, s.rows[i].cells, "Version")))
                 return
             }
-            if !(a is .Terminal | .Create(_) | .Forward | .Rollback | .AddRepo | .UpdateRepos) {
+            if !(a is .Terminal | .Create(_) | .Forward | .Rollback | .AddRepo | .UpdateRepos | .Rename) {
                 let aims = s.aims()
                 if aims.len() == 0 || deeds(s.current_kind()).find_index({ d => d == a }) is .None { return }
                 if aims.len() > 1 && !a.is_bulk() { s.say("${a.label()} works on one object at a time", true); return }
@@ -1421,7 +1470,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
         .Yes => {
             let a = s.ask
             s.ask = .None
-            if a is .Unlock { s.unlocked = true; s.say("Changes unlocked for ${s.at.name}", false); if !(s.after is .None) { s.update(.Ask(s.after)) } }
+            if a is .Unlock { s.unlocked = true; s.say("Changes unlocked for ${s.display(s.at.clone())}", false); if !(s.after is .None) { s.update(.Ask(s.after)) } }
             else { s.perform(a) }
         }
         .Lock => {
@@ -1432,6 +1481,11 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.unlocked = false
             s.say("Changes locked", false)
         }
+        .UseTheme(light) => if s.light != light {
+            s.light = light
+            s.save = true
+            s.say(if light { "Light theme" } else { "Dark theme" }, false)
+        }
         .Quit => ()
     }
 }
@@ -1439,6 +1493,16 @@ pub fn App.update(mut s: App, move msg: Msg) {
 /// Does what was asked, once it is allowed and confirmed.
 priv fn App.perform(mut s: App, d: Deed) {
     match d {
+        .Rename => {
+            if s.renaming.name.is_empty() { return }
+            let t = s.renaming.clone()
+            let name = s.entry.trim()
+            s.aliases.retain({ p => p.0 != t })
+            if !name.is_empty() && name != t.name { s.aliases.push((t.clone(), name.clone())) }
+            s.save = true
+            s.say("Named ${if name.is_empty() { t.name.clone() } else { name.clone() }}", false)
+            return
+        }
         .Terminal => { s.open_shell(); return }
         .Create(i) => {
             let id = s.open_editor("New ${CREATE[i].0}", .Apply)
@@ -1552,6 +1616,7 @@ priv fn App.leave(mut s: App) {
     s.kind = 0
     s.ns = ""
     s.filter = ""
+    s.filter_focused = false
     s.error = ""
     s.namespaces.clear()
     s.rows.clear(); s.by_uid.clear(); s.shown.clear(); s.cols.clear(); s.wants.clear(); s.fresh.clear()

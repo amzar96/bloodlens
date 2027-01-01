@@ -219,6 +219,26 @@ test "the details panel lies over the page and its tabs, and nothing under it mo
     assert !s.open
 }
 
+test "the light theme swaps the surfaces and ink" {
+    let dark = App {}
+    let light = App { light: true }
+    assert canvas(dark).r < 0.2 && ink(dark).r > 0.9
+    assert canvas(light).r > 0.9 && ink(light).r < 0.2
+    assert panel(light).r > panel(dark).r && soft(light).r < soft(dark).r
+}
+
+test "focusing the filter tells the app, so its placeholder can go" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    let id = filter_id(ui.key("root"))
+    w.input_with(mut s, ui.Input.Focus { id }, draw, on_msg)
+    assert s.filter_focused
+    let back = main_id(ui.key("root")).child("side").child("up").child("back")
+    w.input_with(mut s, ui.Input.Focus { id: back }, draw, on_msg)
+    assert !s.filter_focused
+}
+
 test "focus finds the filter, the editor and the terminal where they are drawn" {
     let s = ready()
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
