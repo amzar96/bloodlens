@@ -135,7 +135,8 @@ fn keys(s: App, mut v: ui.View<Msg>) {
     if s.docks.len() > 0 {
         if s.docks[s.dock].kind is .Edit { v.key(.Char { ch: 's' }, cmd, .Dock(.Save)) }
     }
-    if !(s.ask is .None) || !(s.pal is .Closed) || s.menu is .Some(_) { return }
+    if s.menu is .Some(_) { v.key(.Enter, none, .MenuEnter); return }
+    if !(s.ask is .None) || !(s.pal is .Closed) { return }
     v.key(.Char { ch: '/' }, none, .FocusFilter)
     v.key(.Down, none, .Move(1)); v.key(.Up, none, .Move(-1))
     v.key(.Char { ch: 'j' }, none, .Move(1)); v.key(.Char { ch: 'k' }, none, .Move(-1))
@@ -188,7 +189,8 @@ fn edges(s: App, mut v: ui.View<Msg>) {
     let (w, h) = (v.width(), s.h)
     let left = s.left_w()
     let half = GRIP / 2.0
-    grip(s, mut v, "side", ui.Rect { x: left - half, y: 0.0, w: GRIP, h }, false, { x => [("side", x - RAIL_W)] })
+    let side_h = if s.at_home() { h } else { h - BAR_H }
+    grip(s, mut v, "side", ui.Rect { x: left - half, y: 0.0, w: GRIP, h: side_h }, false, { x => [("side", x - RAIL_W)] })
     if s.at_home() { return }
     // The status bar stays below every edge.
     h -= BAR_H
@@ -1300,6 +1302,8 @@ fn ctx_menu(s: App, mut v: ui.View<Msg>) {
                 shadow_blur: 22.0, shadow_dy: 8.0, shadow_alpha: 0.35, fade_enter: true
             })
             v.col("menu", ui.Box { style: card, w: .Fixed(w) }) { mut v =>
+                v.key(.Enter, ui.Mods {}, .MenuEnter)
+                v.key(.Escape, ui.Mods {}, .Back)
                 ctx_item(s, mut v, "open", "Open $name", "↩", .Kind(m.kind))
                 ctx_sep(s, mut v, "sep")
                 ctx_item(s, mut v, "fav", if starred { "Remove from Favorites" } else { "Add to Favorites" }, "", .Star(m.kind))

@@ -80,6 +80,7 @@ pub enum Msg {
     /// Opens the actions for a kind in the sidebar, at this window position.
     KindMenu(u64, f32, f32)
     CloseMenu
+    MenuEnter
     /// Copies the plural name of a kind.
     CopyKind(u64)
     /// Folds every sidebar section, or opens them all.
@@ -1419,6 +1420,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.menu = .Some(Ctx { kind: i, x, y })
         }
         .CloseMenu => s.menu = .None
+        .MenuEnter => if s.menu is .Some(m) { s.update(.Kind(m.kind)) }
         .CopyKind(i) => if i < s.kinds.len() {
             s.menu = .None
             s.clip = plural(s.kinds[i].kind)

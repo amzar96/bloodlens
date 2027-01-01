@@ -325,6 +325,27 @@ test "the sidebar buttons collapse and expand every section" {
     assert w.slab.shown.find(kind0) is .Some(_)
 }
 
+test "a sidebar kind menu opens the kind on Enter" {
+    let s = ready()
+    s.update(.Kind(1))
+    assert s.kind == 1
+    s.update(.KindMenu(0, 60.0, 180.0))
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    w.input_with(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw, on_msg)
+    assert s.kind == 0 && s.menu is .None
+}
+
+test "the sidebar edge stops above the footer bar" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    show(mut w, mut s)
+    let side = ui.key("root").child("e side").child("r").child("grip").child("line")
+    let .Some(i) = w.slab.shown.find(side) else { assert false; return }
+    let r = w.slab.shown.presented[i]
+    assert r.y == 0.0 && r.y + r.h <= 800.0 - BAR_H + 0.1
+}
+
 test "a column edge shows a resize cursor before dragging" {
     let s = ready()
     let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
