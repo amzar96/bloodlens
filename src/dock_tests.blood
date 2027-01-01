@@ -83,3 +83,9 @@ test "two tabs share the dock, and the one that is used takes the keyboard" {
     s.update(.Dock(.Close(0)))
     assert s.split.len() == 0 && s.docks[s.dock].id == c
 }
+
+test "only a real error line is red" {
+    assert log_tone("[INFO] 10.0.0.1 NOERROR qr,rd 86") is .None
+    assert log_tone("[ERROR] plugin/errors: timeout") is .Bad && log_tone("ERROR no disk") is .Bad
+    assert log_tone("NOERROR, then ERROR") is .Bad && log_tone("09:41 WARN slow") is .Busy
+}

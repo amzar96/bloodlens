@@ -127,10 +127,23 @@ fn lines_list(s: App, mut v: ui.View<Msg>, tab: u64) {
     v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(s.to_tab(tab, .Wheel(dy))), _ => .Pass } }
 }
 
+/// True when `word` starts a word in `l`, so `ERROR` isn't found in a DNS server's `NOERROR`.
+fn has_word(l: str, word: str) -> bool {
+    let parts: Vec<str> = []
+    for p in l.split(word) { parts.push(p.clone()) }
+    for i in 0..parts.len() - 1 {
+        if parts[i].is_empty() { return true }
+        let c = parts[i].byte(parts[i].len() - 1)
+        // Not A to Z or a to z.
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return true }
+    }
+    false
+}
+
 /// How bad a log line says it is.
 pub fn log_tone(l: str) -> Tone {
-    if l.contains("ERROR") || l.contains("level=error") || l.contains("FATAL") || l.contains("panic:") || l.contains("\"error\"") || l.contains("\"level\":\"error\"") { return .Bad }
-    if l.contains("WARN") || l.contains("level=warn") || l.contains("\"level\":\"warn") { return .Busy }
+    if has_word(l, "ERROR") || l.contains("level=error") || has_word(l, "FATAL") || l.contains("panic:") || l.contains("\"error\"") || l.contains("\"level\":\"error\"") { return .Bad }
+    if has_word(l, "WARN") || l.contains("level=warn") || l.contains("\"level\":\"warn") { return .Busy }
     .None
 }
 
