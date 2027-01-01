@@ -13,7 +13,7 @@ fn dock(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
             tool(mut v, "full", if s.dock_full { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, if s.dock_full { "Smaller" } else { "Larger" }, soft(), .Dock(.Grow))
             tool(mut v, "fold", if s.dock_folded { "chevron.up" } else { "chevron.down" }, if s.dock_folded { "Show  ⌘J" } else { "Hide  ⌘J" }, soft(), .Dock(.Fold))
         }
-        v.on_drag() { e => match e.kind { .Start => .Some(.Dock(.Hold)), .Move => .Some(.Dock(.Drag(e.dy))), _ => .None } }
+        v.on_drag() { e => match e.kind { .Start => .Some(.Dock(.Hold)), .Move => .Some(.Dock(.Drag(e.dy))), .End => .Some(.Grab("")), _ => .None } }
         if s.dock_folded || s.dock >= s.docks.len() { return }
         v.col_at("body", s.docks[s.dock].id, ui.Box { h: .Fill }) { mut v =>
             match s.docks[s.dock].kind { .Term => terminal(s, mut v), .Log => log_pane(s, mut v, w), .Edit => edit_pane(s, mut v, w) }

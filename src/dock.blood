@@ -90,9 +90,9 @@ pub fn App.dock_h(s: App) -> f32 {
     if s.docks.len() == 0 { return 0.0 }
     if s.dock_folded { return DOCK_BAR }
     let most = std.num.max(s.h - TOP_H - 60.0, 120.0)
-    if s.dock_full { most } else { std.num.max(120.0, std.num.min(s.dock_size, most)) }
+    if s.dock_full { most } else { std.num.max(120.0, std.num.min(s.size("dock", 300.0), most)) }
 }
-priv fn App.dock_w(s: App) -> f32 { std.num.max(s.w - LEFT_W, 200.0) }
+priv fn App.dock_w(s: App) -> f32 { std.num.max(s.w - s.left_w(), 200.0) }
 fn App.log_h(s: App) -> f32 { std.num.max(s.dock_h() - DOCK_BAR - DOCK_TOOLS, 0.0) }
 fn App.log_across(s: App) -> u64 { std.num.max(((s.dock_w() - 32.0) / s.text_cell()).to_u64(), 20) }
 /// Width of a character in logs, documents and editors.
@@ -142,7 +142,7 @@ pub fn App.open_term(mut s: App, title: str, move args: Vec<str>) {
     // Guards every terminal in one place: a program in one can change the cluster.
     if !s.unlocked { s.say("Changes are locked", true); return }
     let id = s.id()
-    let pane = new_pane(s.cell_w, s.cell_h, s.dock_w() - 12.0, std.num.max(s.dock_size - DOCK_BAR - 6.0, 40.0))
+    let pane = new_pane(s.cell_w, s.cell_h, s.dock_w() - 12.0, std.num.max(s.size("dock", 300.0) - DOCK_BAR - 6.0, 40.0))
     s.dock_add(Dock { id, kind: .Term, title: title.clone(), start: move args, pane: .Some(pane) })
 }
 
@@ -421,8 +421,8 @@ fn App.dock_do(mut s: App, move m: DockMsg) {
         .Close(n) => s.dock_close(n)
         .Fold => { s.dock_folded = !s.dock_folded; s.dock_fit() }
         .Grow => { s.dock_full = !s.dock_full; s.dock_folded = false; s.dock_fit() }
-        .Hold => s.dock_held = s.dock_h()
-        .Drag(dy) => { s.dock_size = std.num.max(120.0, s.dock_held - dy); s.dock_full = false; s.dock_folded = false; s.dock_fit() }
+        .Hold => { s.dock_held = s.dock_h(); s.grab = "dock" }
+        .Drag(dy) => { s.dock_full = false; s.dock_folded = false; s.update(.Resize([("dock", std.num.max(120.0, s.dock_held - dy))])) }
         .Term(e) => s.dock_term(i, e)
         .Paste => s.want_paste = true
         .Pasted(t) => match s.docks[i].kind {

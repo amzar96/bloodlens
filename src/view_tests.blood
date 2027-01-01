@@ -65,7 +65,7 @@ test "every hint of the details panel stays inside the window" {
     for tool in [bar.child("lo"), bar.index(0).child("b"), bar.index(3).child("b"), bar.child("mo"), bar.child("x")] {
         let .Some(i) = w.slab.shown.find(tool.child("tip").child("b")) else { assert false; return }
         let r = w.slab.shown.presented[i]
-        assert r.x > LEFT_W && r.x + r.w <= 1280.0
+        assert r.x > s.left_w() && r.x + r.w <= 1280.0
     }
 }
 
@@ -112,4 +112,53 @@ test "a tick box marks a row without opening it" {
     let last = s.out[s.out.len() - 1].clone()
     if last is .Run { args, .. } { assert std.text.join(args, " ") == "delete --wait=false pods/db pods/web-9 --namespace=shop" } else { assert false }
     assert s.marks.len() == 0
+}
+
+/// Drags from the middle of the grip `key` by `dx`, `dy`.
+fn pull(mut w: ui.Scene<Msg>, mut s: App, key: str, dx: f32, dy: f32) {
+    show(mut w, mut s)
+    let (x, y) = middle(w, ui.key("root").child("e $key").child("r").child("grip"))
+    assert x > 0.0 && y > 0.0
+    w.input_with(mut s, ui.Input.Move { x, y }, draw, on_msg)
+    assert s.edge == key
+    w.input_with(mut s, ui.Input.Down { x, y }, draw, on_msg)
+    w.input_with(mut s, ui.Input.Move { x: x + dx, y: y + dy }, draw, on_msg)
+    w.input_with(mut s, ui.Input.Up { x: x + dx, y: y + dy }, draw, on_msg)
+    assert s.grab.is_empty() && s.save
+}
+
+test "a mouse can drag every edge, and a double click gives the usual size back" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    pull(mut w, mut s, "side", 64.0, 0.0)
+    assert s.side_w() == 280.0
+    // Never so wide that the table has no room.
+    pull(mut w, mut s, "side", 900.0, 0.0)
+    assert s.side_w() == 480.0
+    s.update(.Unsize("side"))
+    assert s.side_w() == SIDE_W
+
+    let was = s.widths(1280.0 - s.left_w()).1
+    pull(mut w, mut s, s.col_key(0), 50.0, 0.0)
+    let now = s.widths(1280.0 - s.left_w()).1
+    assert std.f32.abs(now[0] - was[0] - 50.0) < 0.1 && now[1] == was[1]
+
+    s.update(.Row(0))
+    let wide = s.drawer_w()
+    pull(mut w, mut s, "panel", -40.0, 0.0)
+    assert std.f32.abs(s.drawer_w() - wide - 40.0) < 0.1
+    s.unlocked = true
+    let _ = s.open_editor("Edit db", .Replace)
+    pull(mut w, mut s, "dock", 0.0, -80.0)
+    assert s.dock_h() == 380.0
+    // Small windows and sizes kept from a bigger one.
+    s.update(.Sized(860.0, 480.0))
+    assert s.left_w() + s.drawer_w() <= 860.0 - 200.0 || s.drawer_w() == 380.0
+}
+
+test "a wider column takes free room first, then from the next visible column" {
+    assert trade([100.0, 0.0, 80.0, 60.0], 0, 130.0, 10.0) == [130.0, 0.0, 60.0, 60.0]
+    assert trade([100.0, 80.0], 0, 500.0, 0.0) == [140.0, 40.0]
+    assert trade([100.0, 80.0], 1, 500.0, 9.0) == [100.0, 89.0]
+    assert trade([100.0, 80.0], 0, 5.0, 0.0) == [40.0, 80.0]
 }

@@ -39,6 +39,7 @@ Only add kubeconfig files you trust: a kubeconfig can name a program that `kubec
 | GitOps | Argo CD (sync, refresh), Argo Rollouts (promote, abort), Flux (sync, suspend, resume) |
 | Add-ons | KEDA and Karpenter under Autoscaling. External Secrets with sync |
 | Favorites | Right-click a kind in the sidebar to keep it at the top |
+| Sizes | Drag the edge of the sidebar, the details panel, the tabs below or a column. Double-click an edge for its usual size. The app remembers them |
 
 CPU and memory in tables come from metrics-server. Charts of the past hour come from Prometheus, which
 the app finds by its usual service names. Without Prometheus, charts start when you connect.

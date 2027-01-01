@@ -27,6 +27,8 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
     let tty: Vec<Session> = Vec.new_linear()
     let env = child_env()
     let measured = false
+    // The edge that the pointer has its shape from.
+    let pointer = ""
     let trace = std.sys.Env.var("BLOODLENS_TRACE") is .Some(_)
     let seen: u64 = 0
     let running = true
@@ -39,7 +41,7 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
         running = r.next(mut s,
             { s, mut sh =>
                 sh.window_with(ui.app.MAIN, if s.at.name.is_empty() { "Bloodlens" } else { "Bloodlens: ${s.at.name}" }, ui.app.WindowSpec {
-                    kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 800.0 }, min: .Some(ui.Size { w: 860.0, h: 480.0 }), toolbar: .Unified { sidebar_w: LEFT_W }, tabbed: true }
+                    kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 800.0 }, min: .Some(ui.Size { w: 860.0, h: 480.0 }), toolbar: .Unified { sidebar_w: s.left_w() }, tabbed: true }
                 })
                 sh.on_change({ i => Wake.App(.Sized(i.w, i.h)) })
                 sh.fd(ready, .Arrived)
@@ -77,6 +79,11 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.sys.Threads, ui.WindowHost,
                     c.animate(app.child("root").child("home").child("mid").child("list"), .Scroll, std.num.max(0.0, std.num.min(middle, most)), motion.SNAP)
                 }
             })
+        let edge = if s.grab.is_empty() { s.edge.clone() } else { s.grab.clone() }
+        if edge != pointer {
+            pointer = move edge
+            r.with_window(ui.app.MAIN) { mut w => let _ = w.set_cursor(if pointer.is_empty() { .Default } else if pointer == "dock" { .ResizeNS } else { .ResizeEW }) }
+        }
         if trace {
             if !measured { std.sys.Stdio.eprintln("${std.sys.Clock.wall().ns / 1_000_000} frame") }
             let now: u64 = s.rows.len()

@@ -7,7 +7,6 @@ pub const LINE_H: f32 = 18.0
 /// The strip of cluster badges, then the sidebar.
 pub const RAIL_W: f32 = 60.0
 pub const SIDE_W: f32 = 216.0
-pub const LEFT_W: f32 = RAIL_W + SIDE_W
 pub const TEXT_PT: f32 = 11.5
 pub const TOP_H: f32 = 52.0
 pub const HEAD_H: f32 = 28.0
@@ -38,6 +37,14 @@ pub enum Pal { Closed, All, Namespaces, Contexts, Actions }
 pub enum Msg {
     Tick
     Sized(f32, f32)
+    /// The pointer is over an edge that can be dragged, or over none when empty.
+    Over(str)
+    /// Starts dragging an edge, or ends it when empty.
+    Grab(str)
+    /// Sets sizes, each under its key in `App.sizes`.
+    Resize(Vec<(str, f32)>)
+    /// Forgets the sizes whose key starts with this, so they follow the window again.
+    Unsize(str)
     PickMove(i64)
     Pick(u64)
     Connect
@@ -196,6 +203,12 @@ pub struct App {
     pins: Vec<Target> = []
     /// Favorite kinds, each as `resource.group`.
     stars: Vec<str> = []
+    /// What the user dragged to another size, in points: `side`, `panel`, `dock`, and `pods./Name`
+    /// for a column.
+    sizes: Map<str, f32> = Map.new()
+    /// The edge under the pointer, and the one being dragged.
+    edge: str = ""
+    grab: str = ""
     /// The list of clusters covers an open connection.
     home: bool = false
     find_cluster: str = ""
@@ -319,7 +332,6 @@ pub struct App {
     docks: Vec<Dock> = []
     /// The tab in front.
     dock: u64 = 0
-    dock_size: f32 = 300.0
     dock_held: f32 = 0.0
     dock_folded: bool = false
     dock_full: bool = false
@@ -394,6 +406,7 @@ priv fn App.read_source(mut s: App, i: u64) {
 pub fn App.restore(mut s: App, move kept: Settings) {
     s.pins = kept.pins.clone()
     s.stars = kept.stars.clone()
+    for z in kept.sizes { let _ = s.sizes.insert(z.0.clone(), z.1) }
     for f in kept.files { s.sources.push(Source { path: f.clone() }) }
     for i in 0..s.sources.len() { s.read_source(i) }
 }
@@ -401,13 +414,22 @@ pub fn App.restore(mut s: App, move kept: Settings) {
 pub fn App.settings(s: App) -> Settings {
     let out = Settings { pins: s.pins.clone(), stars: s.stars.clone() }
     for f in s.sources { if !f.path.is_empty() { out.files.push(f.path.clone()) } }
+    for (k, w) in s.sizes.entries() { out.sizes.push((k.clone(), w)) }
     out
 }
 pub fn App.list_h(s: App) -> f32 { std.num.max(s.h - s.dock_h() - TOP_H - HEAD_H - FOOT_H, 0.0) }
 pub fn App.text_h(s: App) -> f32 { std.num.max(s.h - s.dock_h() - TOP_H - TABS_H, 0.0) }
-/// Width of the open drawer.
-pub fn drawer_w(total: f32) -> f32 { std.num.max(420.0, (total - LEFT_W) * 0.48) }
-priv fn App.across(s: App) -> u64 { std.num.max(((drawer_w(s.w) - 33.0) / s.text_cell()).to_u64(), 20) }
+pub fn App.size(s: App, key: str, usual: f32) -> f32 { s.sizes.lookup_str(key) ?? usual }
+/// Width of the sidebar. The table and the details panel always keep room to be read.
+pub fn App.side_w(s: App) -> f32 { clamp(s.size("side", SIDE_W), 150.0, std.num.min(s.w - RAIL_W - 600.0, 480.0)) }
+/// Width of the strip and the sidebar.
+pub fn App.left_w(s: App) -> f32 { RAIL_W + s.side_w() }
+/// Width of the open details panel.
+pub fn App.drawer_w(s: App) -> f32 {
+    let room = s.w - s.left_w()
+    clamp(s.size("panel", std.num.max(420.0, room * 0.48)), 380.0, room - 220.0)
+}
+priv fn App.across(s: App) -> u64 { std.num.max(((s.drawer_w() - 33.0) / s.text_cell()).to_u64(), 20) }
 
 fn clamp(x: f32, lo: f32, hi: f32) -> f32 { std.num.max(lo, std.num.min(x, std.num.max(lo, hi))) }
 
@@ -1117,6 +1139,17 @@ pub fn App.update(mut s: App, move msg: Msg) {
             if s.across() != s.text.across { s.text.across = s.across(); s.text.rewrap() }
             s.text.y = if s.text.follow { s.text_max() } else { std.num.min(s.text.y, s.text_max()) }
             s.dock_fit()
+        }
+
+        .Over(e) => s.edge = move e
+        .Grab(e) => { if e.is_empty() && !s.grab.is_empty() { s.save = true }; s.grab = move e }
+        .Resize(all) => { for z in all { let _ = s.sizes.insert(z.0.clone(), z.1) }; s.update(.Sized(s.w, s.h)) }
+        .Unsize(key) => {
+            let gone: Vec<str> = []
+            for k in s.sizes.keys_view() { if k.starts_with(key) { gone.push(k.clone()) } }
+            for k in gone { let _ = s.sizes.remove(k) }
+            s.grab = ""; s.save = true
+            s.update(.Sized(s.w, s.h))
         }
 
         .PickMove(d) => { s.pick = step(s.pick, d, s.clusters().len()); s.pick_moved = true }

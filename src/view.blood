@@ -68,6 +68,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
     let root = box_style(mut v, canvas())
     v.stack("root", ui.Box { style: root, h: .Fill }) { mut v =>
         if s.at_home() { home(s, mut v) } else { main_view(s, mut v) }
+        edges(s, mut v)
         if !(s.pal is .Closed) { palette(s, mut v) }
         if !(s.ask is .None) { ask(s, mut v) }
         if s.toast_until != 0 { toast(s, mut v) }
@@ -118,6 +119,64 @@ fn keys(s: App, mut v: ui.View<Msg>) {
     v.key(.Backspace, cmd, .Ask(.Delete))
 }
 
+// Edges --------------------------------------------------------------------------------------------
+
+/// Points around an edge where the pointer catches it.
+const GRIP: f32 = 8.0
+
+/// An edge that can be dragged, centered on `x`, or on `y` when it lies flat. It is drawn over the
+/// page, so nothing below makes room for it. A double click gives the usual size back.
+fn grip(s: App, mut v: ui.View<Msg>, key: str, at: ui.Rect, flat: bool, sizes: |f32| -> Vec<(str, f32)>) {
+    let on = s.grab == key || (s.grab.is_empty() && s.edge == key)
+    let st = v.style(ui.Style { bg: .Some(if on { accent() } else { ui.Color.clear() }), animate: true })
+    v.col("e $key", ui.Box { h: .Fill }) { mut v =>
+        v.spacer("y", .Fixed(1.0), .Fixed(at.y))
+        v.row("r", ui.Box { h: .Fixed(at.h) }) { mut v =>
+            v.spacer("x", .Fixed(at.x), .Fixed(1.0))
+            v.col("grip", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), align: .Center, justify: .Center }) { mut v =>
+                v.rect("line", ui.Box { style: st, w: .Fixed(if flat { at.w } else { 2.0 }), h: .Fixed(if flat { 2.0 } else { at.h }) })
+            }
+            v.on_input_masked(ui.InputMask.pointer()) { move e => match e.kind {
+                .Down { button, clicks } => if !(button is .Left) { .Pass } else if clicks == 2 { .Send(.Unsize(if key.contains("/") { key[0..(key.find("/") ?? 0) + 1].clone() } else { key.clone() })) } else { .Send(.Grab(key.clone())) }
+                .Move => if s.grab == key { .Send(.Resize(sizes(if flat { e.rect.y + e.y } else { e.rect.x + e.x }))) } else if s.edge != key { .Send(.Over(key.clone())) } else { .Pass }
+                .Up | .Cancel => .Send(.Grab(""))
+                .Leave => .Send(.Over(""))
+                _ => .Pass
+            } }
+        }
+    }
+}
+
+fn edges(s: App, mut v: ui.View<Msg>) {
+    let (w, h) = (v.width(), s.h)
+    let left = s.left_w()
+    let half = GRIP / 2.0
+    grip(s, mut v, "side", ui.Rect { x: left - half, y: 0.0, w: GRIP, h }, false, { x => [("side", x - RAIL_W)] })
+    if s.at_home() { return }
+    let low = h - s.dock_h()
+    let right = if s.open { w - s.drawer_w() } else { w }
+    if s.open { grip(s, mut v, "panel", ui.Rect { x: right - half, y: 0.0, w: GRIP, h: low }, false, { x => [("panel", w - x)] }) }
+    if s.docks.len() > 0 && !s.dock_folded { grip(s, mut v, "dock", ui.Rect { x: left, y: low - half, w: w - left, h: GRIP }, true, { y => [("dock", h - y)] }) }
+    if s.over { return }
+    let (ns_w, ws) = s.widths(std.num.max(right - left, 200.0))
+    let x = left + 12.0 + CHECK_W
+    let spare = right - 12.0 - x - ns_w
+    for one in ws { spare -= one }
+    spare = std.num.max(spare, 0.0)
+    for c in 0..ws.len() {
+        if ws[c] <= 0.0 { continue }
+        let from = x
+        x += ws[c]
+        grip(s, mut v, s.col_key(c), ui.Rect { x: x - half, y: TOP_H, w: GRIP, h: HEAD_H }, false, { at =>
+            let out: Vec<(str, f32)> = []
+            let to = trade(ws, c, at - from, spare)
+            for n in 0..to.len() { out.push((s.col_key(n), to[n])) }
+            out
+        })
+        if c == 0 { x += ns_w }
+    }
+}
+
 // Shared parts --------------------------------------------------------------------------------------
 
 /// A hint under the thing it is in, shown while the pointer is over it. It ends at the thing's
@@ -163,16 +222,16 @@ fn chip(mut v: ui.View<Msg>, key: str, name: str, label: str, strong: bool, msg:
 /// A line of the sidebar.
 /// A kind in the sidebar. A right click makes it a favorite.
 fn entry(s: App, mut v: ui.View<Msg>, i: u64) {
-    nav(mut v, s.kinds[i].icon(), plural(s.kinds[i].kind), "", !s.over && i == s.kind, .Kind(i))
+    nav(s, mut v, s.kinds[i].icon(), plural(s.kinds[i].kind), "", !s.over && i == s.kind, .Kind(i))
     v.on_right_click(.Star(i))
 }
 
-fn nav(mut v: ui.View<Msg>, name: str, label: str, side: str, on: bool, msg: Msg) {
+fn nav(s: App, mut v: ui.View<Msg>, name: str, label: str, side: str, on: bool, msg: Msg) {
     let st = v.style(ui.Style { bg: .Some(if on { fill() } else { ui.Color.clear() }), hover_bg: .Some(if on { fill() } else { tint(0.07) }), radius: 5.0, pad: ui.Insets { left: 8.0, right: 8.0 } })
     v.row("nav", ui.Box { style: st, h: .Fixed(27.0), gap: 7.0, align: .Center }) { mut v =>
         icon(mut v, "i", name, 11.5, if on { ink() } else { soft() })
         let f = font(12.5, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
-        let text = cut(mut v, label, SIDE_W - 62.0 - side.len().to_f32() * 7.0, f)
+        let text = cut(mut v, label, s.side_w() - 62.0 - side.len().to_f32() * 7.0, f)
         v.text("t", text, v.style(ui.Style { color: .Some(if on { ink() } else { soft() }), font: f }))
         if !side.is_empty() { v.spacer("s", .Fill, .Hug); v.text("n", side, text_style(mut v, if on { ink() } else { muted() }, 11.5, ui.FACE_TABULAR_MONO)) }
     }
@@ -248,7 +307,7 @@ fn home(s: App, mut v: ui.View<Msg>) {
             hair(mut v, "h1")
             if !s.ctx_error.is_empty() { v.col("bad", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", s.ctx_error) } }
             for f in s.sources { if !f.error.is_empty() { v.col("file", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => problem(mut v, "e", "Couldn't read ${file_name(f.path)}. ${f.error}") }; break } }
-            let total = std.num.max(v.width() - LEFT_W, 300.0)
+            let total = std.num.max(v.width() - s.left_w(), 300.0)
             let file_w: f32 = std.num.min(total * 0.22, 220.0)
             let name_w = total - file_w - 130.0 - 118.0
             let head = v.style(ui.Style { color: .Some(muted()), font: font(11.0, ui.FACE_SEMIBOLD) })
@@ -314,24 +373,24 @@ fn cluster_row(s: App, mut v: ui.View<Msg>, i: u64, at: (u64, u64), name_w: f32,
 /// The kubeconfig files, each of which narrows the list to its own clusters.
 fn files(s: App, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(panel()), clip_children: true })
-    v.col("files", ui.Box { style: st, w: .Fixed(SIDE_W), h: .Fill }) { mut v =>
+    v.col("files", ui.Box { style: st, w: .Fixed(s.side_w()), h: .Fill }) { mut v =>
         v.spacer("lights", .Fill, .Fixed(TOP_H))
         v.scroll("list", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 } }) { mut v =>
             let sum: u64 = 0
             for f in s.sources { sum += f.items.len() }
-            v.col("all", ui.Box {}) { mut v => nav(mut v, "square.grid.2x2", "All clusters", "$sum", s.only is .None, .Only(.None)) }
+            v.col("all", ui.Box {}) { mut v => nav(s, mut v, "square.grid.2x2", "All clusters", "$sum", s.only is .None, .Only(.None)) }
             heading(mut v, "h", "Kubeconfig files")
             for i in 0..s.sources.len() {
                 let on = s.only == .Some(i)
                 v.row_ix(i, ui.Box { gap: 2.0, align: .Center }) { mut v =>
-                    v.col("n", ui.Box { w: .Fixed(if i == 0 { SIDE_W - 16.0 } else { SIDE_W - 46.0 }) }) { mut v => nav(mut v, "doc.text", file_name(s.sources[i].path), if s.sources[i].ready { "${s.sources[i].items.len()}" } else { "" }, on, .Only(.Some(i))) }
+                    v.col("n", ui.Box { w: .Fixed(if i == 0 { s.side_w() - 16.0 } else { s.side_w() - 46.0 }) }) { mut v => nav(s, mut v, "doc.text", file_name(s.sources[i].path), if s.sources[i].ready { "${s.sources[i].items.len()}" } else { "" }, on, .Only(.Some(i))) }
                     if i > 0 { tool(mut v, "x", "xmark", "Remove from this list", muted(), .RemoveFile(i)) }
                 }
             }
-            v.col("add", ui.Box { pad: ui.Insets { top: 4.0 } }) { mut v => nav(mut v, "plus", "Add kubeconfig...", "", false, .AddFiles) }
+            v.col("add", ui.Box { pad: ui.Insets { top: 4.0 } }) { mut v => nav(s, mut v, "plus", "Add kubeconfig...", "", false, .AddFiles) }
         }
         if s.phase is .Connected {
-            v.col("back", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => chip(mut v, "b", "arrow.uturn.left", "Back to ${cut(mut v, s.at.name, SIDE_W - 110.0, font(12.5, ui.FACE_MEDIUM))}", false, .Home) }
+            v.col("back", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => chip(mut v, "b", "arrow.uturn.left", "Back to ${cut(mut v, s.at.name, s.side_w() - 110.0, font(12.5, ui.FACE_MEDIUM))}", false, .Home) }
         }
     }
 }
@@ -360,7 +419,7 @@ fn problem(mut v: ui.View<Msg>, key: str, text: str) {
 fn main_view(s: App, mut v: ui.View<Msg>) {
     let total = v.width()
     let open = v.spring("drawer", if s.open { 1.0 } else { 0.0 }, motion.SETTLE)
-    let full = drawer_w(total)
+    let full = s.drawer_w()
     let shown = full * open
     v.row("main", ui.Box { h: .Fill }) { mut v =>
         rail(s, mut v)
@@ -368,7 +427,7 @@ fn main_view(s: App, mut v: ui.View<Msg>) {
         let dock_h = s.dock_h()
         v.col("right", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("up", ui.Box { h: .Fill }) { mut v =>
-        let mid = std.num.max(total - LEFT_W - shown, 200.0)
+        let mid = std.num.max(total - s.left_w() - shown, 200.0)
         let mid_st = v.style(ui.Style { clip_children: true })
         v.col("mid", ui.Box { style: mid_st, w: .Fixed(mid), h: .Fill }) { mut v =>
             topbar(s, mut v, mid)
@@ -385,14 +444,14 @@ fn main_view(s: App, mut v: ui.View<Msg>) {
             }
         }
         }
-        if s.docks.len() > 0 { dock(s, mut v, total - LEFT_W, dock_h) }
+        if s.docks.len() > 0 { dock(s, mut v, total - s.left_w(), dock_h) }
         }
     }
 }
 
 fn sidebar(s: App, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(panel()), clip_children: true })
-    v.col("side", ui.Box { style: st, w: .Fixed(SIDE_W), h: .Fill }) { mut v =>
+    v.col("side", ui.Box { style: st, w: .Fixed(s.side_w()), h: .Fill }) { mut v =>
         // The window's own buttons reach a little into this column.
         v.row("up", ui.Box { h: .Fixed(TOP_H), align: .Center, pad: ui.Insets { left: 28.0 } }) { mut v =>
             let bs = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(0.08)), radius: 6.0, pad: ui.Insets { left: 6.0, right: 10.0 } })
@@ -406,7 +465,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
         let hs = v.style(ui.Style { bg: .Some(tint(0.05)), hover_bg: .Some(tint(0.10)), pad: ui.Insets.xy(12.0, 0.0) })
         v.row("cluster", ui.Box { style: hs, h: .Fixed(50.0), gap: 10.0, align: .Center }) { mut v =>
             badge(mut v, "b", s.at.name, 30.0, false)
-            let name = cut(mut v, s.at.name, SIDE_W - 86.0, font(13.0, ui.FACE_SEMIBOLD))
+            let name = cut(mut v, s.at.name, s.side_w() - 86.0, font(13.0, ui.FACE_SEMIBOLD))
             v.text("t", name, text_style(mut v, ink(), 13.0, ui.FACE_SEMIBOLD))
             v.spacer("s", .Fill, .Hug)
             icon(mut v, "c", "chevron.up.chevron.down", 9.5, muted())
@@ -414,7 +473,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
         v.on_click(.OpenPal(.Contexts))
         v.describe_label("Switch cluster, now ${s.at.name}")
         v.scroll("kinds", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 16.0 } }) { mut v =>
-            v.col("over", ui.Box {}) { mut v => nav(mut v, "chart.pie", "Overview", "", s.over, .Overview) }
+            v.col("over", ui.Box {}) { mut v => nav(s, mut v, "chart.pie", "Overview", "", s.over, .Overview) }
             if s.stars.len() > 0 {
                 v.row("stars", ui.Box { h: .Fixed(29.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", "Favorites", text_style(mut v, muted(), 11.0, ui.FACE_SEMIBOLD)) }
                 for i in 0..s.kinds.len() { if s.starred(i) { v.col_at("star", i, ui.Box {}) { mut v => entry(s, mut v, i) } } }
@@ -503,10 +562,45 @@ pub fn fit_cols(cols: Vec<Col>, wants: Vec<f32>, w: f32) -> Vec<f32> {
     out
 }
 
-fn table(s: App, mut v: ui.View<Msg>, w: f32) {
+/// Width of the namespace column and of each other one, in a table `w` points wide. Columns the
+/// user dragged keep their width, and shrink together when the row is too narrow for them.
+pub fn App.widths(s: App, w: f32) -> (f32, Vec<f32>) {
     let body = std.num.max(w - 24.0 - CHECK_W, 100.0)
     let ns_w: f32 = if s.kinds.len() > 0 && s.kinds[s.kind].namespaced && s.ns.is_empty() { std.num.min(150.0, body * 0.2) } else { 0.0 }
-    let ws = fit_cols(s.cols, s.wants, body - ns_w)
+    let out = fit_cols(s.cols, s.wants, body - ns_w)
+    let kept = false
+    let sum: f32 = 0.0
+    let mine: Vec<f32> = []
+    for c in 0..out.len() {
+        let w = s.sizes.lookup_str(s.col_key(c))
+        if w is .Some(_) { kept = true }
+        // A column that came later, such as CPU, takes what it wants.
+        mine.push(w ?? if s.cols[c].wide { 0.0 } else { s.wants[c] })
+        sum += mine[c]
+    }
+    if !kept || sum <= 0.0 { return (ns_w, out) }
+    for c in 0..out.len() { out[c] = mine[c] * std.num.min((body - ns_w) / sum, 1.0) }
+    (ns_w, out)
+}
+/// The name of a column's width in `App.sizes`.
+pub fn App.col_key(s: App, c: u64) -> str { "${s.kinds[s.kind].star()}/${s.cols[c].name}" }
+
+const COL_MIN: f32 = 40.0
+/// Makes column `c` `want` wide. It grows into the row's `spare` room first and then into the next
+/// visible column, so nothing leaves the row.
+pub fn trade(ws: Vec<f32>, c: u64, want: f32, spare: f32) -> Vec<f32> {
+    let out = ws.clone()
+    let next = c
+    for n in c + 1..ws.len() { if ws[n] > 0.0 { next = n; break } }
+    let give = if next == c { 0.0 } else { std.num.max(ws[next] - COL_MIN, 0.0) }
+    out[c] = clamp(want, COL_MIN, ws[c] + spare + give)
+    let over = out[c] - ws[c] - spare
+    if over > 0.0 && next != c { out[next] -= over }
+    out
+}
+
+fn table(s: App, mut v: ui.View<Msg>, w: f32) {
+    let (ns_w, ws) = s.widths(w)
     let hf = font(11.0, ui.FACE_SEMIBOLD)
     v.row("head", ui.Box { h: .Fixed(HEAD_H), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         check(mut v, s.marks.len() > 0 && s.marks.len() >= s.shown.len(), s.marks.len() > 0, "Mark all rows", .MarkAll)
