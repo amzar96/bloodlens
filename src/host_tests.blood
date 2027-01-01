@@ -1,0 +1,54 @@
+namespace bloodlens
+
+test "the proxy's port is read once its line is complete" {
+    assert proxy_port("Starting to serve on 127.0.0.1:644") == 0
+    assert proxy_port("Starting to serve on 127.0.0.1:64452\n") == 64452
+    assert proxy_port("Starting to serve on 127.0.0.1:64452\r\n") == 64452
+    assert proxy_port("error: no context\n") == 0
+}
+
+test "the secret path is new each time and has 128 bits" {
+    provide { std.sys.Random.Live } {
+    let a = secret_path() catch { std.os.Errno { .. } => "" }
+    let b = secret_path() catch { std.os.Errno { .. } => "" }
+    assert a.len() == 33 && a.starts_with("/") && a != b
+    }
+}
+
+test "a cluster's name can't end a PowerShell string" {
+    assert ps_quote("a'; Remove-Item x; '") == "'a''; Remove-Item x; '''"
+}
+
+test "a hint names the keys that Windows has" {
+    assert win_keys("New window  ⇧⌘N") == "New window  Ctrl+Shift+N"
+    assert win_keys("Delete  ⌘⌫") == "Delete  Ctrl+Backspace" && win_keys("Go to anything  ⌘K") == "Go to anything  Ctrl+K"
+}
+
+test "Windows has glyphs for the sun and the moon" {
+    assert win_glyph("sun.max") == "\u{E706}" && win_glyph("moon") == "\u{E708}"
+}
+
+test "on Windows a terminal's program gets Ctrl+C, and the app gets Ctrl+Shift" {
+    let p = new_pane(7.0, 14.0, 400.0, 200.0)
+    let plain = ui.InputEvent { kind: .Key { key: .Char { ch: 'c' }, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 200.0 }, mods: ui.Mods { cmd: true }, time_ns: 0 }
+    assert term_input(plain, p, true) is .Some(.Key(k)) && k.mods.ctrl && !k.mods.super_key
+    assert term_input(plain, p, false) is .None
+    let both = ui.InputEvent { mods: ui.Mods { cmd: true, shift: true }, ..plain }
+    assert term_input(both, p, true) is .None
+}
+
+test "on Windows a letter typed twice reaches the console as two presses with a release between" {
+    let p = new_pane(7.0, 14.0, 400.0, 200.0)
+    let acts: Vec<ui.terminal.PaneAction> = []
+    // What the console asks for when it starts.
+    p.feed("\x1b[?9001h", 0, mut acts)
+    let sent = ""
+    for kind in [ui.InputKind.Text { text: "a" }, ui.InputKind.KeyUp { key: .Char { ch: 'a' } }, ui.InputKind.Text { text: "a" }] {
+        let e = ui.InputEvent { kind: kind.clone(), x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 200.0 }, mods: ui.Mods {}, time_ns: 0 }
+        let .Some(i) = term_input(e, p, true) else { assert false; return }
+        acts.clear()
+        p.handle_input(i, 0, mut acts)
+        for a in acts { if a is .SendBytes(b) { sent.push(std.text.from_utf8_lossy(b.view_of())) } }
+    }
+    assert sent == "\x1b[65;30;97;1;0;1_\x1b[65;30;97;0;0;1_\x1b[65;30;97;1;0;1_"
+}

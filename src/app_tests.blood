@@ -335,6 +335,17 @@ test "a cluster can be renamed and unpinned from its right-click menu" {
     assert !s.pinned(t.clone())
 }
 
+test "a renamed cluster shows its context in a change dialog" {
+    let s = App {}
+    let t = Target { file: "", name: "demo" }
+    assert s.cluster_line(t.clone()) == "demo"
+    s.aliases.push((t.clone(), "staging"))
+    assert s.display(t.clone()) == "staging" && s.cluster_line(t.clone()) == "staging (demo)"
+    let plain = Target { file: "", name: "prod" }
+    s.aliases.push((plain.clone(), "prod"))
+    assert s.cluster_line(plain) == "prod"
+}
+
 test "the warnings section folds, and a fresh page opens it again" {
     let s = ready()
     s.update(.FoldWarnings)

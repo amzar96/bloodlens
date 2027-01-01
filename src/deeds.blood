@@ -135,7 +135,7 @@ pub fn Deed.is_quick(d: Deed) -> bool { d is .Edit | .Shell | .Attach | .Termina
 /// Changes nothing in the cluster, so the lock doesn't matter.
 pub fn Deed.is_safe(d: Deed) -> bool { d is .Visit | .Stop }
 
-/// Changes only this Mac's own Helm settings or how a cluster is shown.
+/// Changes only this computer's own Helm settings or how a cluster is shown.
 pub fn Deed.is_local(d: Deed) -> bool { d is .AddRepo | .UpdateRepos | .Rename }
 
 /// Whether several objects can take it at once.
@@ -153,11 +153,11 @@ pub fn Deed.explain(d: Deed) -> str {
         .NodeShell => "This starts a privileged pod in kube-system and gives you a root shell on the node. The pod is removed when you type exit."
         .Debug => "This adds a temporary busybox container to the pod. It stays listed in the pod until the pod is replaced."
         .Trigger => "This starts one job now. The schedule stays as it is."
-        .Forward => "It opens on this Mac only, and closes when you lock changes, leave the cluster or quit."
+        .Forward => "It opens on this computer only, and closes when you lock changes, leave the cluster or quit."
         .Rename => "This name only shows in Bloodlens. The kubeconfig and the cluster keep their own names."
         .Rollback => "Helm installs that revision again, as a new one."
         .Install => "The next step shows the chart's values. Nothing is installed before you save them."
-        .AddRepo => "Helm on this Mac will offer the charts of this address. Only add ones you trust: a chart can create anything you can."
+        .AddRepo => "Helm on this computer will offer the charts of this address. Only add ones you trust: a chart can create anything you can."
         .Sync => "The cluster is brought in line with its source now."
         .Promote => "The rollout goes on to its next step without waiting."
         .Abort => "The rollout stops, and all traffic goes back to the stable version."
