@@ -150,6 +150,8 @@ pub enum Msg {
     Yes
     Lock
     UseTheme(bool)
+    /// Opens the system's About window.
+    About
     Quit
 }
 
@@ -409,6 +411,7 @@ pub struct App {
     clip: str = ""
     /// Open the file picker.
     ask_files: bool = false
+    ask_about: bool = false
     /// Settings changed.
     save: bool = false
     /// Fetch the clipboard for the tab in front.
@@ -1292,6 +1295,7 @@ priv fn App.find(mut s: App) {
             } }
             all.push(Hit { label: if s.light { "Use dark theme" } else { "Use light theme" }, hint: "Appearance", act: .UseTheme(!s.light) })
             all.push(Hit { label: "New window", hint: "⇧⌘N", act: .NewWindow })
+            all.push(Hit { label: "About Bloodlens", hint: "Version $VERSION", act: .About })
             if s.docks.len() > 1 { all.push(Hit { label: if s.split.len() > 0 { "Show one tab" } else { "Show two tabs side by side" }, hint: "⌘D", act: .Dock(.Split) }) }
             all.push(Hit { label: "Switch cluster", hint: "⌘O", act: .OpenPal(.Contexts) })
             all.push(Hit { label: if s.unlocked { "Lock changes" } else { "Unlock changes" }, hint: "Security", act: if s.unlocked { .Lock } else { .Ask(.Unlock) } })
@@ -1639,6 +1643,7 @@ pub fn App.update(mut s: App, move msg: Msg) {
             s.save = true
             s.say(if light { "Light theme" } else { "Dark theme" }, false)
         }
+        .About => s.ask_about = true
         .Quit => ()
     }
 }

@@ -365,7 +365,9 @@ fn rail(s: App, mut v: ui.View<Msg>) {
                 v.describe_label(shown)
             }
         }
-        v.col("look", ui.Box { w: .Fixed(RAIL_W), align: .Center, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+        v.col("look", ui.Box { w: .Fixed(RAIL_W), align: .Center, gap: 4.0, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+            // A Mac has this in the app's menu.
+            if std.os.windows() { tool(s, mut v, "about", "info.circle", "About Bloodlens", muted(s), .About, .Right) }
             tool(s, mut v, "theme", if s.light { "moon" } else { "sun.max" }, if s.light { "Dark theme" } else { "Light theme" }, muted(s), .UseTheme(!s.light), .Right)
         }
     }

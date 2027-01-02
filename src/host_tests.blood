@@ -40,7 +40,7 @@ test "a hint names the keys that Windows has" {
 test "Windows has glyphs for the sun and the moon" {
     assert win_glyph("sun.max") == "\u{E706}" && win_glyph("moon") == "\u{E708}"
     assert win_glyph("chevron.up.2") == "\u{E70E}" && win_glyph("chevron.down.2") == "\u{E70D}"
-    assert win_glyph("arrow.up.right") == "\u{E8A7}"
+    assert win_glyph("arrow.up.right") == "\u{E8A7}" && win_glyph("info.circle") == "\u{E946}"
 }
 
 test "on Windows a terminal's program gets Ctrl+C, and the app gets Ctrl+Shift" {
@@ -66,4 +66,18 @@ test "on Windows a letter typed twice reaches the console as two presses with a 
         for a in acts { if a is .SendBytes(b) { sent.push(std.text.from_utf8_lossy(b.view_of())) } }
     }
     assert sent == "\x1b[65;30;97;1;0;1_\x1b[65;30;97;0;0;1_\x1b[65;30;97;1;0;1_"
+}
+
+test "About says the versions that package.blood holds" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("package.blood")?
+        assert text.contains("version: \"$VERSION\"") && text.contains("toolchain: \"$BLOOD\"")
+    }
+    assert about_text().starts_with("Bloodlens: $VERSION\nBlood: $BLOOD\n")
+}
+
+test "the palette opens About" {
+    let s = ready()
+    s.update(.OpenPal(.All)); s.update(.Query("about")); s.update(.PalEnter)
+    assert s.ask_about && s.pal is .Closed
 }
