@@ -199,13 +199,24 @@ fn App.tab_at_x(s: App, x: f32) -> Option<u64> {
     .Some(std.num.min(bar.first + slot, last - 1))
 }
 
-/// Moves tab `from` to place `to`, keeping the active tab and the split as they were.
+/// Keeps the two split panes in the same left-to-right order as their tabs in the bar.
+fn App.sync_split(mut s: App) {
+    if s.split.len() != 2 { return }
+    if s.docks.find_index({ d => d.id == s.split[0] }) is .Some(a) {
+        if s.docks.find_index({ d => d.id == s.split[1] }) is .Some(b) {
+            if a > b { let first = s.split[0]; s.split[0] = s.split[1]; s.split[1] = first }
+        }
+    }
+}
+
+/// Moves tab `from` to place `to`, keeping the active tab and the split in step.
 fn App.move_dock(mut s: App, from: u64, to: u64) {
     if from >= s.docks.len() || to >= s.docks.len() || from == to { return }
     let active = if s.dock < s.docks.len() { s.docks[s.dock].id } else { 0 }
     let dragged = s.docks.remove(from) catch { NotFound {} => return }
     let _ = s.docks.insert(to, move dragged) catch { NotFound {} => return }
     if active != 0 { if s.docks.find_index({ d => d.id == active }) is .Some(i) { s.dock = i } }
+    s.sync_split()
 }
 
 /// Puts the tabs back in the order they had before a cancelled drag.
@@ -219,6 +230,7 @@ fn App.restore_tabs(mut s: App) {
         let _ = s.docks.insert(pos, move held) catch { NotFound {} => continue }
     }
     if active != 0 { if s.docks.find_index({ d => d.id == active }) is .Some(i) { s.dock = i } }
+    s.sync_split()
 }
 
 /// Brings tab `n` to the front: into the active half when the dock is split.

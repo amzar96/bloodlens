@@ -146,7 +146,7 @@ If the connection fails, the app stays on this page and shows the cause.
 | Sidebar | Sections fold. Collapse all and expand all sit above the section list |
 | Details | Charts, containers, probes, conditions, events, certificates, and clickable links to every related object. Links stand out and open on click |
 | Logs | All pods of a workload in one view, by time. Pick a container, find, show times, see the run before a crash, go to bottom, select text to copy it, save to a file |
-| Terminals | Tabs for your own shell on this cluster, a pod, a debug container or a node. Drag a tab left or right to reorder, and scroll the tab strip when many tabs are open |
+| Terminals | Tabs for your own shell on this cluster, a pod, a debug container or a node. Drag a tab left or right to reorder, where swapping the split tabs swaps the panes too, and scroll the tab strip when many tabs are open |
 | Changes | Create from a template, edit YAML with colors and undo, see what you changed and revert it, delete, scale, restart, roll back |
 | Jobs and nodes | Run a CronJob now, suspend, resume, cordon, drain |
 | Port forwards | Open a port of a pod or service on this Mac. It reconnects by itself after a rollout |
@@ -187,7 +187,7 @@ If the connection fails, the app stays on this page and shows the cause.
 | ↑ ↓ or j k, Enter, Esc | Move, open, close |
 | o, y, l, s, e | Overview, YAML, logs, shell, edit |
 | ⌘C | Copy the selection, the name, or the YAML or log on screen. In a log, ⌘A selects every line |
-| Drag a tab | Move a tab left or right in the dock bar |
+| Drag a tab | Move a tab left or right in the dock bar. In a split view, the panes follow the tab order |
 | ⌘⌫ | Delete. Confirm with ⌘Enter |
 
 ## Security

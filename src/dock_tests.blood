@@ -205,3 +205,28 @@ test "a tab can be dragged to another place and a cancelled drag puts it back" {
     s.update(.Dock(.TabDragCancel))
     assert s.docks[0].id == ids[1] && s.docks[1].id == ids[2] && s.docks[2].id == ids[0]
 }
+
+test "reordering split tabs swaps the panes left and right" {
+    let s = ready()
+    s.unlocked = true
+    for t in ["one", "two"] { s.open_term(t, ["true"]) }
+    let ids = [s.docks[0].id, s.docks[1].id]
+    s.update(.Dock(.Split))
+    assert s.split == [ids[0], ids[1]]
+    let bar = s.tab_bar()
+    let x0 = s.left_w() + 8.0 + bar.each * 0.5
+    let x1 = s.left_w() + 8.0 + bar.each * 1.5
+    s.update(.Dock(.TabDragStart(0, x0)))
+    s.update(.Dock(.TabDragMove(ids[0], x1)))
+    assert s.docks[0].id == ids[1] && s.docks[1].id == ids[0]
+    assert s.split == [ids[1], ids[0]]
+    let all = s.panes()
+    assert all[0].0 == 0 && all[1].0 == 1 && s.docks[all[0].0].id == ids[1]
+    s.update(.Dock(.TabDragEnd(ids[0])))
+    // A cancelled drag puts both the tabs and the panes back.
+    s.update(.Dock(.TabDragStart(1, x1)))
+    s.update(.Dock(.TabDragMove(ids[0], x0)))
+    assert s.split == [ids[0], ids[1]]
+    s.update(.Dock(.TabDragCancel))
+    assert s.docks[0].id == ids[1] && s.split == [ids[1], ids[0]]
+}
