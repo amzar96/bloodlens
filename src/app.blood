@@ -405,6 +405,14 @@ pub struct App {
     split: Vec<u64> = []
     dock_folded: bool = false
     dock_full: bool = false
+    /// First tab shown when the tab strip has more tabs than fit.
+    tab_first: u64 = 0
+    tab_wheel: f32 = 0.0
+    /// The tab being dragged to a new place, where the pointer started, and the order before.
+    tab_drag: Option<u64> = .None
+    tab_start_x: f32 = 0.0
+    tab_moved: bool = false
+    tab_before: Vec<u64> = []
 
     /// For the main loop to act on.
     out: Vec<Cmd> = []
@@ -1573,8 +1581,16 @@ pub fn App.update(mut s: App, move msg: Msg) {
         .Entry(t) => s.entry = move t
         .Reveal => { s.reveal = !s.reveal; if s.tab is .Yaml { s.show_yaml() } else { s.ask_details() } }
         .Copy => {
-            s.clip = if s.open && s.tab is .Yaml { std.text.join(s.text.lines, "\n") }
-                else if s.selected() is .Some(i) { s.rows[i].name.clone() } else { "" }
+            if s.open && s.tab is .Yaml {
+                s.clip = std.text.join(s.text.lines, "\n")
+            } else if s.docks.len() > 0 && s.dock < s.docks.len() && s.docks[s.dock].kind is .Log {
+                let chosen = s.docks[s.dock].selected()
+                s.clip = if chosen.is_empty() { std.text.join(s.docks[s.dock].text.lines, "\n") } else { chosen }
+            } else if s.selected() is .Some(i) {
+                s.clip = s.rows[i].name.clone()
+            } else {
+                s.clip = ""
+            }
             if !s.clip.is_empty() { s.say("Copied", false) }
         }
 
@@ -1790,6 +1806,12 @@ priv fn App.leave(mut s: App) {
     s.relisting = false
     s.table = 0
     s.sel = ""
+    s.tab_first = 0
+    s.tab_wheel = 0.0
+    s.tab_drag = .None
+    s.tab_moved = false
+    s.tab_start_x = 0.0
+    s.tab_before.clear()
 }
 
 /// What to do about a failed connection, then the first line of kubectl's own words.
