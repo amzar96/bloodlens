@@ -20,7 +20,7 @@ pub enum DockKind { Term, Log, Edit }
 pub enum Save { Replace, Apply, Helm(Vec<str>) }
 
 pub struct Pod { name: str, containers: Vec<str> }
-pub struct LogLine { stamp: str, who: str, text: str }
+pub struct LogLine { stamp: str, who: str, text: str, seq: u64 }
 /// One container's log. `who` is how its lines are signed.
 pub struct Feed { id: u64, who: str }
 
@@ -56,6 +56,8 @@ pub struct Dock {
     only: str = ""
     feeds: Vec<Feed> = []
     lines: Vec<LogLine> = []
+    /// Next number for a line, so a selection can follow it when lines sort or leave.
+    seq: u64 = 0
     text: Text = Text { follow: true }
     /// Per line of `text`, how many of its bytes say where it came from.
     heads: Vec<u64> = []
@@ -503,15 +505,46 @@ pub fn split_stamp(l: str) -> (str, str) {
     (l[0..at].clone(), if at + 1 <= l.len() { l[at + 1..l.len()].clone() } else { "" })
 }
 
+fn Dock.text_seq(d: Dock, line: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for n in 0..d.lines.len() {
+        if !d.passes(d.lines[n]) { continue }
+        if seen == line { return .Some(d.lines[n].seq) }
+        seen += 1
+    }
+    .None
+}
+
+fn Dock.seq_text(d: Dock, seq: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for n in 0..d.lines.len() {
+        if !d.passes(d.lines[n]) { continue }
+        if d.lines[n].seq == seq { return .Some(seen) }
+        seen += 1
+    }
+    .None
+}
+
 fn App.dock_lines(mut s: App, id: u64, lines: Vec<str>) -> bool {
     let h = s.log_h()
     for i in 0..s.docks.len() {
         let .Some(f) = s.docks[i].feeds.find_index({ f => f.id == id }) else { continue }
         let who = s.docks[i].feeds[f].who.clone()
         let had = s.docks[i].lines.len()
+        let old_held = s.docks[i].sel_held
+        let old_from = s.docks[i].sel_from
+        let old_caret = s.docks[i].sel_caret
+        let from_anchor: Option<(u64, u64)> = .None
+        let caret_anchor: Option<(u64, u64)> = .None
+        if old_from is .Some(spot) {
+            if s.docks[i].text_seq(spot.line) is .Some(seq) { from_anchor = .Some((seq, spot.at)) }
+            if s.docks[i].text_seq(old_caret.line) is .Some(seq) { caret_anchor = .Some((seq, old_caret.at)) }
+        }
         for l in lines {
             let (stamp, text) = split_stamp(l)
-            s.docks[i].lines.push(LogLine { stamp, who: who.clone(), text })
+            let seq = s.docks[i].seq
+            s.docks[i].seq += 1
+            s.docks[i].lines.push(LogLine { stamp, who: who.clone(), text, seq })
         }
         // Several logs arrive in turns, so put them in order of time.
         let late = s.docks[i].feeds.len() > 1 && had > 0 && s.docks[i].lines[had].stamp < s.docks[i].lines[had - 1].stamp
@@ -521,6 +554,13 @@ fn App.dock_lines(mut s: App, id: u64, lines: Vec<str>) -> bool {
         if late || over {
             let before = s.docks[i].text.rows.len()
             s.docks[i].relay()
+            if from_anchor is .Some(a) && caret_anchor is .Some(c) {
+                if s.docks[i].seq_text(a.0) is .Some(fl) && s.docks[i].seq_text(c.0) is .Some(cl) {
+                    s.docks[i].sel_from = .Some(Spot { line: fl, at: a.1 })
+                    s.docks[i].sel_caret = Spot { line: cl, at: c.1 }
+                    s.docks[i].sel_held = old_held
+                }
+            }
             let after = s.docks[i].text.rows.len()
             // Rows left the top: keep the ones being read in place.
             if over && after < before { s.docks[i].text.y = std.num.max(s.docks[i].text.y - (before - after).to_f32() * LINE_H, 0.0) }

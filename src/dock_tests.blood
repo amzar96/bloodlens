@@ -139,16 +139,59 @@ test "a log selection copies when the mouse lets go" {
     s.update(.Dock(.Select { spot: Spot { line: 1, at: 3 }, extend: false, clicks: 3 }))
     s.update(.Dock(.SelectRelease))
     assert s.clip == "w-1  second line"
-    // Command-C copies the selection, or the whole log when there is none.
+    // Command-C copies the selection in the log.
     s.update(.Dock(.Select { spot: Spot { line: 0, at: 0 }, extend: false, clicks: 1 }))
     s.update(.Dock(.SelectTo(Spot { line: 0, at: 11 })))
     s.clip = ""
     s.update(.Copy)
     assert s.clip == "w-1  hello "
+    // With no log selection, Command-C copies the selected pod's name, even with the dock folded.
+    let r = s.rows.find_index({ x => x.name == "web-10" }) ?? 0
+    s.update(.Row(r))
     s.update(.Dock(.SelectTo(Spot { line: 0, at: 0 })))
     s.clip = ""
     s.update(.Copy)
-    assert s.clip == "w-1  hello world\nw-1  second line"
+    assert s.clip == "web-10"
+    s.update(.Dock(.SelectTo(Spot { line: 0, at: 11 })))
+    s.update(.Dock(.Fold))
+    s.clip = ""
+    s.update(.Copy)
+    assert s.clip == "web-10"
+    // Copy its name copies the name even when the log has a selection.
+    s.clip = ""
+    s.update(.CopyName)
+    assert s.clip == "web-10"
+}
+
+test "a selection survives a late line from another pod" {
+    let s = ready()
+    let id = s.id()
+    s.dock_add(Dock { id, kind: .Log, title: "web", feeds: [Feed { id: 901, who: "a" }, Feed { id: 902, who: "b" }] })
+    s.apply(.Lines { id: 901, lines: ["2027-01-01T00:00:01.000000Z hello world", "2027-01-01T00:00:03.000000Z third"] })
+    s.update(.Dock(.Select { spot: Spot { line: 0, at: 3 }, extend: false, clicks: 1 }))
+    s.update(.Dock(.SelectTo(Spot { line: 0, at: 8 })))
+    s.apply(.Lines { id: 902, lines: ["2027-01-01T00:00:02.000000Z second"] })
+    s.update(.Dock(.SelectRelease))
+    assert s.clip == "hello"
+}
+
+test "a selection follows its line when the oldest lines leave" {
+    let s = ready()
+    let id = s.id()
+    s.dock_add(Dock { id, kind: .Log, title: "web", feeds: [Feed { id: 901, who: "a" }] })
+    let first: Vec<str> = []
+    for i in 0..LOG_KEEP + 2500 {
+        first.push("2027-01-01T00:00:00.${i}Z line $i")
+    }
+    s.apply(.Lines { id: 901, lines: first })
+    let line = s.docks[0].lines.len() - 2
+    s.update(.Dock(.Select { spot: Spot { line, at: 3 }, extend: false, clicks: 1 }))
+    s.update(.Dock(.SelectTo(Spot { line, at: 7 })))
+    let newer: Vec<str> = []
+    for i in 0..2001 { newer.push("2027-01-02T00:00:00Z added $i") }
+    s.apply(.Lines { id: 901, lines: newer })
+    s.update(.Dock(.SelectRelease))
+    assert s.clip == "line"
 }
 
 test "go to bottom returns the log to the latest line" {

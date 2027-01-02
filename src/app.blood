@@ -136,6 +136,8 @@ pub enum Msg {
     Entry(str)
     Reveal
     Copy
+    /// Copies the name of the selected row.
+    CopyName
     OpenPal(Pal)
     Query(str)
     PalMove(i64)
@@ -1261,7 +1263,7 @@ priv fn App.find(mut s: App) {
                 if s.pal is .Actions && s.marks.len() < 2 {
                     if k.has_pods() { all.push(Hit { label: "Show logs", hint: "L", act: .Logs }) }
                     if k.group != "local" && k.resource != "charts" { all.push(Hit { label: "Show YAML", hint: "Y", act: .Show(.Yaml) }) }
-                    all.push(Hit { label: "Copy its name", hint: "⌘C", act: .Copy })
+                    all.push(Hit { label: "Copy its name", hint: "⌘C", act: .CopyName })
                 }
                 for d in deeds(k) {
                     if s.marks.len() > 1 { if d.is_bulk() { all.push(Hit { label: "${d.label()} ${s.marks.len()} ${lower(plural(k.kind))}", hint: d.key_hint(), act: .Ask(d) }) } }
@@ -1583,14 +1585,17 @@ pub fn App.update(mut s: App, move msg: Msg) {
         .Copy => {
             if s.open && s.tab is .Yaml {
                 s.clip = std.text.join(s.text.lines, "\n")
-            } else if s.docks.len() > 0 && s.dock < s.docks.len() && s.docks[s.dock].kind is .Log {
-                let chosen = s.docks[s.dock].selected()
-                s.clip = if chosen.is_empty() { std.text.join(s.docks[s.dock].text.lines, "\n") } else { chosen }
-            } else if s.selected() is .Some(i) {
-                s.clip = s.rows[i].name.clone()
             } else {
-                s.clip = ""
+                let chosen = if !s.dock_folded && s.docks.len() > 0 && s.dock < s.docks.len() && s.docks[s.dock].kind is .Log {
+                    s.docks[s.dock].selected()
+                } else { "" }
+                s.clip = if !chosen.is_empty() { chosen }
+                    else if s.selected() is .Some(i) { s.rows[i].name.clone() } else { "" }
             }
+            if !s.clip.is_empty() { s.say("Copied", false) }
+        }
+        .CopyName => {
+            s.clip = if s.selected() is .Some(i) { s.rows[i].name.clone() } else { "" }
             if !s.clip.is_empty() { s.say("Copied", false) }
         }
 
